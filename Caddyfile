@@ -16,6 +16,12 @@
 		file_server
 	}
 
+	handle /delete-data-instructions {
+		rewrite * /delete-data-instructions.html
+		root * /srv/legal
+		file_server
+	}
+
 	handle {
 		reverse_proxy app:80
 	}
