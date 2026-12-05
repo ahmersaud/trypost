@@ -5,11 +5,8 @@ import { computed } from 'vue';
 
 import AppLogo from '@/components/app/AppLogo.vue';
 import LanguageSelect from '@/components/app/LanguageSelect.vue';
-import G2ReviewsLink from '@/components/app/reviews/G2ReviewsLink.vue';
-import ReviewCard from '@/components/app/reviews/ReviewCard.vue';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { useGuestLocale } from '@/composables/app/useGuestLocale';
-import { REVIEWS } from '@/lib/app/reviews';
 import type { Auth } from '@/types';
 
 const widthClass = {
@@ -39,17 +36,10 @@ const page = usePage();
 const isGuest = computed(() => !(page.props.auth as Auth).user);
 const { locale, languages } = useGuestLocale();
 
-const reviews = REVIEWS.map((review, index) => ({
-    ...review,
-    rotation: index % 2 === 0 ? '-rotate-1' : 'rotate-1',
-}));
-
-// The marquee scrolls one full copy of the list, so a second copy fills the gap
-// it leaves behind. Both copies must render identically for the loop to be
-// seamless, hence the rotation living on the review rather than on the index.
-const loopedReviews = [
-    ...reviews.map((review) => ({ ...review, duplicate: false })),
-    ...reviews.map((review) => ({ ...review, duplicate: true })),
+const highlights = [
+    { title: 'Connect accounts', body: 'Bring your social channels together.' },
+    { title: 'Plan content', body: 'Create and schedule posts ahead of time.' },
+    { title: 'Publish', body: 'Manage publishing from one workspace.' },
 ];
 </script>
 
@@ -133,59 +123,50 @@ const loopedReviews = [
                 class="relative flex h-full flex-col items-center overflow-hidden rounded-[20px] bg-primary-subtle px-12 pt-14 text-center xl:px-16"
             >
 
+                <div
+                    class="motion-auth-reveal mb-6 inline-flex rounded-full bg-card px-4 py-2 text-xs font-bold tracking-wider uppercase shadow-sm"
+                >
+                    Apptech Social
+                </div>
+
                 <h2
                     class="motion-auth-reveal max-w-lg font-heading text-[clamp(30px,3.2vw,48px)] leading-[1.12] font-normal tracking-[-0.03em] text-balance text-foreground"
                 >
-                    {{ $t('auth.reviews.heading') }}
+                    Manage your social presence from one place.
                 </h2>
 
+                <p
+                    class="motion-auth-fade mt-5 max-w-md text-base leading-relaxed text-muted-foreground"
+                >
+                    Connect your social accounts, create and schedule content,
+                    and manage publishing across your channels.
+                </p>
+
                 <div
-                    class="motion-auth-fade relative mt-10 min-h-0 w-full flex-1 overflow-hidden [mask-image:linear-gradient(to_bottom,transparent,black_12%,black_82%,transparent)]"
+                    class="motion-auth-fade mt-10 grid w-full max-w-lg grid-cols-1 gap-4 text-start xl:grid-cols-3"
+                    data-testid="auth-highlights"
                 >
                     <div
-                        class="marquee mx-auto flex w-full max-w-md flex-col gap-4 text-start"
-                        data-testid="auth-reviews"
+                        v-for="highlight in highlights"
+                        :key="highlight.title"
+                        class="rounded-xl bg-card p-5 shadow-sm"
                     >
-                        <ReviewCard
-                            v-for="(review, index) in loopedReviews"
-                            :key="`${review.key}-${index}`"
-                            :review="review"
-                            :class="review.rotation"
-                            :aria-hidden="review.duplicate"
-                        />
+                        <div class="font-medium text-foreground">
+                            {{ highlight.title }}
+                        </div>
+                        <p class="mt-2 text-sm text-muted-foreground">
+                            {{ highlight.body }}
+                        </p>
                     </div>
                 </div>
-                <G2ReviewsLink
-                    class="motion-auth-fade my-6"
-                    data-testid="auth-reviews-g2-link"
-                />
+
+                <p
+                    class="motion-auth-fade mt-auto mb-8 pt-10 text-sm font-medium text-muted-foreground"
+                >
+                    Built and operated by Apptech Private Limited
+                </p>
             </div>
         </div>
     </div>
 </template>
 
-<style scoped>
-@keyframes marquee-down {
-    0% {
-        transform: translateY(calc(-50% - 0.5rem));
-    }
-
-    100% {
-        transform: translateY(0);
-    }
-}
-
-.marquee {
-    animation: marquee-down 45s linear infinite;
-}
-
-.marquee:hover {
-    animation-play-state: paused;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .marquee {
-        animation: none;
-    }
-}
-</style>
