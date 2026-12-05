@@ -4,23 +4,20 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers\App;
 
+use App\Actions\Billing\StartGenericTrial;
 use App\Actions\Billing\StartSubscriptionCheckout;
+use App\Enums\Billing\CheckoutOrigin;
 use App\Enums\Billing\Interval;
-use App\Enums\PostHog\CheckoutEvent;
+use App\Enums\Plan\Slug;
 use App\Enums\PostHog\WelcomeEvent;
-use App\Enums\SocialAccount\Platform as SocialPlatform;
-use App\Enums\SocialAccount\Status;
 use App\Enums\User\Goal;
 use App\Enums\User\Persona;
-use App\Enums\User\ReferralSource;
-use App\Http\Requests\App\Welcome\StoreWelcomeConnectRequest;
+use App\Enums\User\PreviousSoftware;
 use App\Http\Requests\App\Welcome\StoreWelcomeGoalsRequest;
 use App\Http\Requests\App\Welcome\StoreWelcomePersonaRequest;
-use App\Http\Requests\App\Welcome\StoreWelcomePlanRequest;
-use App\Http\Requests\App\Welcome\StoreWelcomeReferralSourceRequest;
+use App\Http\Requests\App\Welcome\StoreWelcomeSoftwareRequest;
+use App\Http\Resources\App\OfferResource;
 use App\Http\Resources\App\PlanResource;
-use App\Http\Resources\App\SocialAccountResource;
-use App\Http\Resources\App\WelcomeSummaryResource;
 use App\Models\Plan;
 use App\Services\PostHogService;
 use Illuminate\Http\RedirectResponse;
@@ -28,7 +25,6 @@ use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response as InertiaResponse;
 use Symfony\Component\HttpFoundation\Response;
-use Throwable;
 
 class WelcomeController extends Controller
 {
@@ -40,10 +36,9 @@ class WelcomeController extends Controller
 
         $user = $request->user();
 
-        return Inertia::render('welcome/Persona', [
+        return Inertia::render('app/welcome/Persona', [
             'personas' => array_map(fn (Persona $persona): string => $persona->value, Persona::cases()),
             'selected' => $user->persona?->value,
-            'welcome' => WelcomeSummaryResource::make($user),
         ]);
     }
 
@@ -79,10 +74,9 @@ class WelcomeController extends Controller
 
         $user = $request->user();
 
-        return Inertia::render('welcome/Goals', [
+        return Inertia::render('app/welcome/Goals', [
             'goals' => array_map(fn (Goal $goal): string => $goal->value, Goal::cases()),
             'selected' => $user->goals ?? [],
-            'welcome' => WelcomeSummaryResource::make($user),
         ]);
     }
 
@@ -107,10 +101,10 @@ class WelcomeController extends Controller
             $user->account,
         );
 
-        return redirect()->route('app.welcome.referral-source');
+        return redirect()->route('app.welcome.software');
     }
 
-    public function referralSource(Request $request): InertiaResponse|RedirectResponse
+    public function software(Request $request): InertiaResponse|RedirectResponse
     {
         if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true)) {
             return $redirect;
@@ -118,126 +112,77 @@ class WelcomeController extends Controller
 
         $user = $request->user();
 
-        return Inertia::render('welcome/ReferralSource', [
-            'sources' => array_map(fn (ReferralSource $source): string => $source->value, ReferralSource::cases()),
-            'selected' => $user->referral_source?->value,
-            'welcome' => WelcomeSummaryResource::make($user),
+        return Inertia::render('app/welcome/Software', [
+            'software' => array_map(fn (PreviousSoftware $software): array => [
+                'value' => $software->value,
+                'name' => $software->brandName(),
+            ], PreviousSoftware::cases()),
+            'selected' => $user->previous_software?->value,
         ]);
     }
 
-    public function storeReferralSource(
-        StoreWelcomeReferralSourceRequest $request,
-        PostHogService $postHog,
-    ): RedirectResponse {
+    public function storeSoftware(StoreWelcomeSoftwareRequest $request, PostHogService $postHog): RedirectResponse
+    {
         if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true)) {
             return $redirect;
         }
 
         $user = $request->user();
-        $referralSource = (string) $request->validated('referral_source');
+        $previousSoftware = (string) $request->validated('previous_software');
 
-        $user->update(['referral_source' => $referralSource]);
+        $user->update(['previous_software' => $previousSoftware]);
 
         $postHog->identify($user->id, [
-            'referral_source' => $referralSource,
+            'previous_software' => $previousSoftware,
         ]);
         $postHog->capture(
             $user->id,
-            WelcomeEvent::Referral->value,
-            ['referral_source' => $referralSource],
+            WelcomeEvent::Software->value,
+            ['previous_software' => $previousSoftware],
             $user->account,
         );
-
-        return redirect()->route('app.welcome.connect');
-    }
-
-    public function connect(Request $request): InertiaResponse|RedirectResponse
-    {
-        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireReferral: true)) {
-            return $redirect;
-        }
-
-        $user = $request->user();
-        $workspace = $user->currentWorkspace;
-
-        abort_unless($workspace !== null, Response::HTTP_NOT_FOUND);
-
-        return Inertia::render('welcome/Connect', [
-            'platforms' => SocialPlatform::connectableOptions(),
-            'accounts' => SocialAccountResource::collection(
-                $workspace->socialAccounts()->orderBy('id')->get(),
-            )->resolve(),
-            'welcome' => WelcomeSummaryResource::make($user),
-        ]);
-    }
-
-    public function storeConnect(StoreWelcomeConnectRequest $request, PostHogService $postHog): RedirectResponse
-    {
-        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireReferral: true)) {
-            return $redirect;
-        }
-
-        abort_unless($request->user()->currentWorkspace !== null, Response::HTTP_NOT_FOUND);
-
-        $user = $request->user();
-
-        try {
-            $postHog->capture(
-                $user->id,
-                WelcomeEvent::Connect->value,
-                ['platforms' => $request->connectedPlatforms()],
-                $user->account,
-            );
-        } catch (Throwable $e) {
-            report($e);
-        }
 
         return redirect()->route('app.welcome.plan');
     }
 
     public function plan(Request $request): InertiaResponse|RedirectResponse
     {
-        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireReferral: true, requireConnect: true)) {
+        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireSoftware: true)) {
             return $redirect;
         }
 
-        return Inertia::render('welcome/Plan', [
-            'plans' => PlanResource::collection(
-                Plan::active()->orderBy('sort')->get(),
-            )->resolve(),
-            'welcome' => WelcomeSummaryResource::make($request->user()),
+        $plan = Plan::active()->where('slug', Slug::Socials)->firstOrFail();
+        $offer = $request->user()->account->currentOffer();
+
+        return Inertia::render('app/welcome/Plan', [
+            'plan' => PlanResource::make($plan)->resolve(),
+            'offer' => filled($offer) ? OfferResource::make($offer)->resolve() : null,
         ]);
     }
 
     public function storePlan(
-        StoreWelcomePlanRequest $request,
+        Request $request,
         StartSubscriptionCheckout $checkout,
-        PostHogService $postHog,
     ): Response|RedirectResponse {
-        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireReferral: true, requireConnect: true)) {
+        if ($redirect = $this->redirectIfStepIncomplete($request, requireGoals: true, requireSoftware: true)) {
             return $redirect;
         }
 
         $user = $request->user();
-        $plan = Plan::active()->findOrFail($request->validated('plan_id'));
+        $plan = Plan::active()->where('slug', Slug::Socials)->firstOrFail();
         $priceId = Interval::Monthly->priceIdFor($plan);
 
-        abort_if($priceId === null, Response::HTTP_INTERNAL_SERVER_ERROR, 'Price is not configured.');
+        abort_if(blank($priceId), Response::HTTP_INTERNAL_SERVER_ERROR, 'Price is not configured.');
 
-        $response = $checkout->redirect($user->account, $priceId, route('app.welcome.plan'), $plan);
+        $offer = $user->account->currentOffer();
 
-        try {
-            $postHog->capture(
-                $user->id,
-                CheckoutEvent::Started->value,
-                ['plan_name' => $plan->name, 'interval' => Interval::Monthly->value],
-                $user->account,
-            );
-        } catch (Throwable $e) {
-            report($e);
+        if ($offer?->startsWithoutCard()) {
+            StartGenericTrial::execute($user, $plan, $offer);
+
+            return redirect()->route('app.billing.processing', ['from' => CheckoutOrigin::Welcome->value]);
         }
 
-        return $response;
+        return $checkout->redirect($user->account, $priceId, route('app.welcome.plan'), $plan, $offer);
     }
 
     public function subscriptionRequired(Request $request): InertiaResponse|RedirectResponse
@@ -249,10 +194,10 @@ class WelcomeController extends Controller
         }
 
         if ($user->isAccountOwner()) {
-            return redirect()->route('app.welcome.persona');
+            return redirect()->route('app.welcome.plan');
         }
 
-        return Inertia::render('welcome/SubscriptionRequired', [
+        return Inertia::render('app/welcome/SubscriptionRequired', [
             'ownerName' => $user->account?->owner?->name,
         ]);
     }
@@ -260,8 +205,7 @@ class WelcomeController extends Controller
     private function redirectIfStepIncomplete(
         Request $request,
         bool $requireGoals = false,
-        bool $requireReferral = false,
-        bool $requireConnect = false,
+        bool $requireSoftware = false,
     ): ?RedirectResponse {
         if ($redirect = $this->redirectIfUnavailable($request)) {
             return $redirect;
@@ -269,7 +213,7 @@ class WelcomeController extends Controller
 
         $user = $request->user();
 
-        if (! $user->persona) {
+        if (blank($user->persona)) {
             return redirect()->route('app.welcome.persona');
         }
 
@@ -277,15 +221,8 @@ class WelcomeController extends Controller
             return redirect()->route('app.welcome.goals');
         }
 
-        if ($requireReferral && ! $user->referral_source) {
-            return redirect()->route('app.welcome.referral-source');
-        }
-
-        if ($requireConnect && ! $user->currentWorkspace?->socialAccounts()
-            ->where('status', Status::Connected)
-            ->exists()
-        ) {
-            return redirect()->route('app.welcome.connect');
+        if ($requireSoftware && blank($user->previous_software)) {
+            return redirect()->route('app.welcome.software');
         }
 
         return null;

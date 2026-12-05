@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Enums\Post\PublishStatus;
 use App\Enums\Post\Status as PostStatus;
 use App\Models\Post;
 use App\Support\PostStatusRules;
@@ -13,7 +14,6 @@ test('blocks editing for terminal statuses', function (PostStatus $status) {
 })->with([
     PostStatus::Publishing,
     PostStatus::Published,
-    PostStatus::PartiallyPublished,
     PostStatus::Failed,
 ]);
 
@@ -26,14 +26,14 @@ test('allows editing for non terminal statuses', function (PostStatus $status) {
     PostStatus::Scheduled,
 ]);
 
-test('blocks deletion for published statuses', function (PostStatus $status) {
+test('blocks deletion for sent and failed statuses', function (PostStatus $status) {
     $post = Post::factory()->make(['status' => $status]);
 
     expect(PostStatusRules::blocksDeletion($post))->toBeTrue();
 })->with([
     PostStatus::Publishing,
     PostStatus::Published,
-    PostStatus::PartiallyPublished,
+    PostStatus::Failed,
 ]);
 
 test('allows deletion for draft, scheduled and failed statuses', function (PostStatus $status) {
@@ -43,7 +43,6 @@ test('allows deletion for draft, scheduled and failed statuses', function (PostS
 })->with([
     PostStatus::Draft,
     PostStatus::Scheduled,
-    PostStatus::Failed,
 ]);
 
 test('requires explicit schedule when status is scheduled and post has no usable schedule', function (?string $scheduledAt, bool $expected) {
@@ -64,3 +63,12 @@ test('does not require explicit schedule for non scheduled statuses', function (
     expect(PostStatusRules::requiresExplicitSchedule($post, PostStatus::Draft->value))->toBeFalse()
         ->and(PostStatusRules::requiresExplicitSchedule(null, PostStatus::Scheduled->value))->toBeTrue();
 });
+
+test('allows deleting a published post the network deleted, but not one still publishing', function (PostStatus $status, bool $blocked) {
+    $post = Post::factory()->make(['status' => $status, 'publish_status' => PublishStatus::Deleted]);
+
+    expect(PostStatusRules::blocksDeletion($post))->toBe($blocked);
+})->with([
+    'published' => [PostStatus::Published, false],
+    'publishing' => [PostStatus::Publishing, true],
+]);

@@ -53,11 +53,7 @@ class DeleteWorkspace
 
             self::pruneInvitesForWorkspace($workspace);
 
-            // Capture paths inside the lock so uploads that raced into the
-            // transaction are included in post-commit filesystem cleanup.
-            $mediaPaths = PurgeWorkspace::execute($workspace);
-
-            $settlement = new StrandedSettlement(mediaPaths: $mediaPaths);
+            PurgeWorkspace::execute($workspace);
 
             if ($account) {
                 $settlement = $settlement->merge(
@@ -89,7 +85,7 @@ class DeleteWorkspace
     {
         Invite::query()
             ->where('account_id', $workspace->account_id)
-            ->whereNull('accepted_at')
+            ->pending()
             ->whereJsonContains('workspaces', $workspace->id)
             ->get()
             ->each(function (Invite $invite) use ($workspace): void {

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-use App\Enums\Workspace\ContentLanguage;
+use App\Enums\User\Locale;
 
 /**
  * Content markers for destructive copy. Key parity across locales is covered by
@@ -28,6 +28,7 @@ $accountDeleteInvitedMemberMarkers = [
     'ru' => 'приглашённые участники',
     'tr' => 'davet edilen üyeler',
     'ar' => 'الأعضاء المدعوون',
+    'id' => 'anggota yang diundang',
 ];
 
 /**
@@ -50,6 +51,7 @@ $workspaceDeleteConditionalMemberMarkers = [
     'ru' => 'без другого workspace в TryPost',
     'tr' => 'Başka bir TryPost workspace',
     'ar' => 'مساحة عمل أخرى في TryPost',
+    'id' => 'tanpa workspace TryPost lain',
 ];
 
 test('workspace delete members warning describes conditional permanent deletion', function () {
@@ -110,13 +112,13 @@ test('workspace delete members warning is conditional in every locale', function
         ->all()
 );
 
-test('destructive copy locale markers cover every ContentLanguage', function () use (
+test('destructive copy locale markers cover every Locale', function () use (
     $accountDeleteInvitedMemberMarkers,
     $workspaceDeleteConditionalMemberMarkers,
 ) {
     expect(array_keys($accountDeleteInvitedMemberMarkers))
-        ->toEqualCanonicalizing(ContentLanguage::values());
+        ->toEqualCanonicalizing(Locale::values());
 
     expect(array_keys($workspaceDeleteConditionalMemberMarkers))
-        ->toEqualCanonicalizing(ContentLanguage::values());
+        ->toEqualCanonicalizing(Locale::values());
 });

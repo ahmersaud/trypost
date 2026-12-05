@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 return [
     'title' => 'Fatturazione',
 
@@ -12,19 +14,18 @@ return [
     'subscribe' => [
         'billed_monthly' => 'Fatturazione mensile',
         'prices' => [
-            'first_month' => '$1',
             'socials' => ['monthly' => '$19', 'yearly_per_month' => '$15.83', 'yearly' => '$190'],
             'workspaces' => ['monthly' => '$99', 'yearly_per_month' => '$82.50', 'yearly' => '$990'],
         ],
     ],
 
     'plans' => [
-        'title' => 'Piani',
         'description' => 'Fai upgrade o downgrade in qualsiasi momento.',
         'monthly' => 'Mensile',
         'yearly' => 'Annuale',
         'save_two_months' => '2 mesi gratis',
         'per_month' => '/mese',
+        'per_year' => '/anno',
         'workspaces_one' => 'Un workspace',
         'workspaces_unlimited' => 'Workspace illimitati',
         'workspaces_tooltip' => 'Un workspace è un brand o un cliente, separato dagli altri: con i propri account social, firme, etichette, analytics, permessi dei membri e connessione MCP.',
@@ -34,51 +35,72 @@ return [
         'select' => 'Scegli :plan',
         'upgrade' => 'Fai upgrade a :plan',
         'downgrade' => 'Fai downgrade a :plan',
-        'start_first_month' => 'Inizia a :price',
-        'per_first_month' => '/primo mese',
-        'then_monthly' => 'Poi :price/mese',
         'billed_yearly_total' => 'Fatturato annualmente · :price (2 mesi gratis)',
         'socials_tagline' => 'Ideale per creator e piccole marche.',
         'workspaces_tagline' => 'Ideale per agenzie e grandi attività.',
         'everything_included' => 'Tutto incluso',
         'features' => [
             'networks_all' => 'Tutti i social network inclusi',
-            'networks_all_tooltip' => 'Puoi pubblicare su tutti questi social.',
+            'networks_all_tooltip' => 'Pubblica su tutti da un unico posto.',
             'accounts_unlimited' => 'Account social illimitati',
             'accounts_unlimited_tooltip' => 'Collega tutti gli account che vuoi, anche più di uno dello stesso social. Tre Instagram, per esempio.',
-            'calendar' => 'Calendario mensile, settimanale e giornaliero',
-            'calendar_tooltip' => 'Guarda tutto il mese in un colpo d\'occhio: cosa è pianificato, programmato e già pubblicato. Passa a settimana o giorno quando ti serve il dettaglio.',
-            'ai' => 'TryPost Copilot',
-            'ai_tooltip' => 'Il tuo assistente IA per scrivere e rivedere i post.',
-            'mcp' => 'MCP: pubblica da Claude, ChatGPT o Grok',
-            'mcp_tooltip' => 'Collega Claude, ChatGPT o Grok al tuo workspace. Chiedigli di creare e programmare post, recuperare le metriche, capire cosa ha funzionato meglio e pianificare il prossimo contenuto dai tuoi dati.',
-            'repurpose' => 'Repurpose: trasforma un post in tanti',
-            'repurpose_tooltip' => 'Scegli un account di origine. Ogni nuovo post che pubblichi lì viene ripubblicato automaticamente sugli altri tuoi social. Non devi aprire TryPost.',
-            'analytics' => 'Analytics',
-            'analytics_tooltip' => 'Ottieni metriche come impression, copertura, like e commenti per ogni post e ogni account, tutto in un unico posto.',
-            'team' => 'Membri illimitati',
+            'calendar' => 'Calendario dei contenuti',
+            'ideas' => 'Pianificazione dei contenuti',
+            'ideas_tooltip' => 'Annota le tue idee, organizzale in un unico posto e trasforma le migliori in contenuti quando vuoi.',
+            'calendar_tooltip' => 'Vedi tutti i post programmati e pubblicati in un unico posto, per mese o per settimana.',
+            'ai' => 'Assistente IA per scrivere',
+            'ai_tooltip' => 'Scrivi, riscrivi e regola il tono dei tuoi post con l’IA, nella tua lingua.',
+            'mcp' => 'Usa TryPost da Claude o ChatGPT',
+            'mcp_tooltip' => 'Collega Claude, ChatGPT o un’altra IA. Chiedile di creare e programmare post, riempire la coda, organizzare le idee e mostrarti la crescita.',
+            'repurpose' => 'Ripubblicazione automatica dei video',
+            'repurpose_tooltip' => 'Hai pubblicato un video su Instagram? TryPost lo ripubblica automaticamente su TikTok, YouTube, Facebook e sugli altri tuoi social.',
+            'analytics' => 'Analisi avanzate',
+            'analytics_tooltip' => 'Vedi tutti i tuoi social insieme, come i follower totali, o filtra per social e per post. Visualizzazioni, copertura, like, commenti e altro, per capire cosa funziona.',
+            'team' => 'Membri del team illimitati',
             'team_tooltip' => 'Invita nel team tutte le persone che vuoi, senza costi extra. Decidi cosa può fare ciascuna e approva i post prima della pubblicazione.',
         ],
     ],
 
-    'plan' => [
-        'trial' => 'Prova',
-        'cancelling' => 'In cancellazione',
-        'trial_ends' => 'La prova termina',
+    'current_plan' => [
+        'statuses' => [
+            'active' => 'Attivo',
+            'trial' => 'Prova gratuita',
+            'cancelling' => 'Annullato',
+            'past_due' => 'Scaduto',
+        ],
+        'change' => 'Cambia piano',
+        'subscribe' => 'Abbonati ora',
+        'trial_until' => 'Prova fino al :date',
+        'cancelled' => 'Annullato, termina il :date',
+        'discount_until' => ':discount di sconto fino al :date',
+        'discount_forever' => ':discount di sconto su ogni pagamento',
+        'discount_once' => ':discount di sconto sul prossimo pagamento',
     ],
 
     'subscription' => [
-        'title' => 'Metodo di pagamento',
+        'title' => 'Metodi di pagamento',
+        'default' => 'Predefinito',
         'description' => 'Aggiorna la carta o i dati di fatturazione su Stripe.',
         'no_payment_method' => 'Nessun metodo di pagamento ancora registrato.',
-        'expires_on' => 'Scade il :month/:year',
+        'expires_on' => 'Scade il :date',
         'manage_stripe' => 'Gestisci su Stripe',
     ],
 
+    'tabs' => [
+        'plan' => 'Piano',
+        'invoices' => 'Fatture',
+    ],
+
     'invoices' => [
-        'title' => 'Fatture',
-        'description' => 'Scarica le tue fatture passate.',
+        'columns' => [
+            'date' => 'Data',
+            'amount' => 'Importo',
+            'status' => 'Stato',
+        ],
+        'empty_title' => 'Ancora nessuna fattura',
+        'empty_description' => 'Le tue fatture appariranno qui dopo il primo pagamento.',
         'paid' => 'Pagata',
+        'download' => 'Scarica fattura',
     ],
 
     'flash' => [

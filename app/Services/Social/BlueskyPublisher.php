@@ -4,32 +4,36 @@ declare(strict_types=1);
 
 namespace App\Services\Social;
 
+use App\Dto\MediaItem;
 use App\Enums\Media\Type as MediaType;
 use App\Enums\SocialAccount\Platform;
 use App\Exceptions\Social\BlueskyPublishException;
-use App\Models\PostPlatform;
+use App\Exceptions\Social\ErrorCategory;
+use App\Models\Post;
 use App\Models\SocialAccount;
-use App\Services\Brand\SafeHttpFetcher;
+use App\Services\Http\SafeHttpFetcher;
 use App\Services\Media\MediaOptimizer;
 use App\Services\Social\Concerns\HasSocialHttpClient;
+use App\Services\Social\Concerns\PublishesThreads;
 use App\Services\Social\LinkCard\LinkCardFetcher;
 use App\Services\Social\LinkCard\LinkCardMetadata;
+use App\Support\Social\MediaDownload;
+use App\Support\Social\PublishContentValidator;
+use App\Support\Social\ThreadProgress;
 use App\Support\UrlDetector;
 use Carbon\CarbonInterface;
 use Exception;
 use Illuminate\Http\Client\Response;
-use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
-use RuntimeException;
 use Throwable;
 
 class BlueskyPublisher
 {
     use HasSocialHttpClient;
-
-    /** Seconds allowed for a remote media download (large videos need time). */
-    private const DOWNLOAD_TIMEOUT = 600;
+    use PublishesThreads;
 
     /** Short timeout for the card thumbnail download (attacker-influenceable og:image, not a large media upload). */
     private const THUMB_DOWNLOAD_TIMEOUT = 15;
@@ -40,75 +44,94 @@ class BlueskyPublisher
     /** Poll getJobStatus up to this many times before timing out. */
     private const VIDEO_POLL_MAX_ATTEMPTS = 150;
 
-    /** Wall-clock budget (seconds) for the whole upload+poll+retry flow, kept under the 600s job timeout so a stuck transcode degrades to text instead of being killed mid-flight. */
+    /** Wall-clock budget (seconds) for the whole upload+poll+retry flow before media preparation fails. */
     private const VIDEO_PROCESSING_BUDGET = 420;
 
     private const JOB_STATE_COMPLETED = 'JOB_STATE_COMPLETED';
 
     private const JOB_STATE_FAILED = 'JOB_STATE_FAILED';
 
-    public function publish(PostPlatform $postPlatform): array
+    public function publish(Post $post): array
     {
-        $this->validateContentLength($postPlatform);
+        PublishContentValidator::validate($post);
 
-        $content = $postPlatform->post->content ? app(ContentSanitizer::class)->sanitize($postPlatform->post->content, $postPlatform->platform) : null;
+        $content = app(ContentSanitizer::class)->forPost($post);
 
-        $account = $postPlatform->socialAccount;
-        $service = $account->meta['service'] ?? config('trypost.platforms.bluesky.default_service');
+        $account = $post->socialAccount;
+        $service = $account->bluesky_service;
 
         // Refresh token if needed
         if ($account->needsProactiveTokenRefresh()) {
             app(ConnectionVerifier::class)->refreshToken($account);
         }
 
-        $medias = $postPlatform->post->mediaItems;
-        $embed = null;
+        $lookForLiveReply = ThreadProgress::hasPublishedRoot($post->error_context);
 
-        // Upload images if present (max 4)
-        if ($medias->count() > 0) {
-            $images = [];
-            foreach ($medias->take(4) as $media) {
-                if ($media->isImage()) {
-                    $blob = $this->uploadBlob($account, $service, $media->url, $media->mime_type);
-                    if ($blob) {
-                        $images[] = [
-                            'alt' => $media->altTextFor(Platform::Bluesky) ?? '',
-                            'image' => $blob,
-                        ];
-                    }
-                }
-            }
+        return $this->publishThread(
+            $post,
+            ThreadProgress::hash((string) $content, $post->mediaItems->map(fn (MediaItem $item): string => $item->id)->all()),
+            fn (): array => $this->publishRoot($post, $account, $service, $content),
+            function (string $text, Collection $media, array $parent, array $root) use ($account, $service, &$lookForLiveReply): array {
+                $live = $lookForLiveReply ? $this->liveReply($account, $text, $parent) : null;
+                $lookForLiveReply = false;
 
-            if (count($images) > 0) {
-                $embed = [
-                    '$type' => BlueskyLexicon::EMBED_IMAGES,
-                    'images' => $images,
-                ];
-            }
+                return $live ?? $this->publishReply($account, $service, $text, $media, $parent, $root);
+            },
+        );
+    }
+
+    /**
+     * A resumed thread may have posted its next reply before the response was
+     * lost. Our own reply with the same text under the parent is that reply.
+     *
+     * @param  array<string, mixed>  $parent
+     * @return array{id: string, url: string, uri: string, cid: string}|null
+     */
+    private function liveReply(SocialAccount $account, string $text, array $parent): ?array
+    {
+        try {
+            $response = $this->socialHttp()->get(BlueskyLexicon::xrpc(config('trypost.platforms.bluesky.public_appview'), BlueskyLexicon::GET_POST_THREAD), [
+                'uri' => (string) data_get($parent, 'uri'),
+                'depth' => 1,
+                'parentHeight' => 0,
+            ]);
+        } catch (Throwable) {
+            return null;
         }
 
-        // A post carries either images or a single video, never both. Only look
-        // for a video when no image embed was built (mirrors the official client).
-        if ($embed === null) {
-            $video = $medias->first(fn ($media) => $media->isVideo());
+        $reply = collect($response->successful() ? (array) data_get($response->json(), 'thread.replies', []) : [])
+            ->first(fn (mixed $reply): bool => data_get($reply, 'post.author.did') === $account->platform_user_id
+                && data_get($reply, 'post.record.text') === $text
+                && is_string(data_get($reply, 'post.uri'))
+                && is_string(data_get($reply, 'post.cid')));
 
-            if ($video) {
-                $videoBlob = $this->uploadVideo($account, $service, $video->url, $video->mime_type);
-
-                if ($videoBlob) {
-                    $embed = [
-                        '$type' => BlueskyLexicon::EMBED_VIDEO,
-                        'video' => $videoBlob,
-                    ];
-                }
-            }
+        if ($reply === null) {
+            return null;
         }
+
+        $postId = basename((string) data_get($reply, 'post.uri'));
+
+        return [
+            'id' => $postId,
+            'url' => $this->buildPostUrl($account->username, $postId),
+            'uri' => (string) data_get($reply, 'post.uri'),
+            'cid' => (string) data_get($reply, 'post.cid'),
+        ];
+    }
+
+    /**
+     * @return array{id: string, url: string, uri: string, cid: string}
+     */
+    private function publishRoot(Post $post, SocialAccount $account, string $service, ?string $content): array
+    {
+        $medias = $post->mediaItems;
+        $embed = $this->mediaEmbed($account, $service, $medias);
 
         // No image or video embed, so a bare link can carry a preview card.
         // Bluesky does not hydrate cards server-side: the client must attach an
         // app.bsky.embed.external built from the page's OpenGraph metadata.
-        if ($embed === null && $medias->isEmpty() && $content !== null) {
-            $embed = $this->buildExternalEmbed($postPlatform->socialAccount, $service, $content);
+        if ($embed === null && $medias->isEmpty() && $content !== null && $post->attachesLinkPreview()) {
+            $embed = $this->buildExternalEmbed($post->socialAccount, $service, $content);
         }
 
         // Parse facets (links, mentions, hashtags) from text
@@ -130,8 +153,146 @@ class BlueskyPublisher
             $record['facets'] = $facets;
         }
 
+        return $this->createPostRecord($account, $service, $record);
+    }
+
+    /**
+     * Up to four images, or else a single video. A post carries either images
+     * or one video, never both: a video is only looked for when no image embed
+     * was built (mirrors the official client).
+     *
+     * @param  Collection<int, MediaItem>  $medias
+     * @return array<string, mixed>|null
+     */
+    private function mediaEmbed(SocialAccount $account, string $service, Collection $medias): ?array
+    {
+        $images = $medias->take(4)->filter(fn (MediaItem $media): bool => $media->isImage());
+
+        if ($images->isNotEmpty()) {
+            return $this->imagesEmbed($account, $service, $images);
+        }
+
+        $video = $medias->first(fn (MediaItem $media): bool => $media->isVideo());
+
+        if (blank($video)) {
+            return null;
+        }
+
+        return $this->videoEmbed($account, $service, $video);
+    }
+
+    /**
+     * @param  Collection<int, MediaItem>  $images
+     * @return array<string, mixed>
+     */
+    private function imagesEmbed(SocialAccount $account, string $service, Collection $images): array
+    {
+        return [
+            '$type' => BlueskyLexicon::EMBED_IMAGES,
+            'images' => $images->map(fn (MediaItem $image): array => [
+                'alt' => $image->altTextFor(Platform::Bluesky) ?? '',
+                'image' => $this->uploadImage($account, $service, $image),
+                ...$this->aspectRatio($image),
+            ])->values()->all(),
+        ];
+    }
+
+    /**
+     * Without an aspect ratio, Bluesky clients draw the image inside a default
+     * frame and leave empty bands around it.
+     *
+     * @return array{aspectRatio?: array{width: int, height: int}}
+     */
+    private function aspectRatio(MediaItem $image): array
+    {
+        $width = $image->width() ?? 0;
+        $height = $image->height() ?? 0;
+
+        if ($width <= 0) {
+            return [];
+        }
+
+        if ($height <= 0) {
+            return [];
+        }
+
+        return ['aspectRatio' => ['width' => $width, 'height' => $height]];
+    }
+
+    /**
+     * The video embed, with its alt text when it has one (an image's `alt` is
+     * required, a video's optional).
+     *
+     * @return array<string, mixed>
+     */
+    private function videoEmbed(SocialAccount $account, string $service, MediaItem $video): array
+    {
+        $embed = [
+            '$type' => BlueskyLexicon::EMBED_VIDEO,
+            'video' => $this->uploadVideo($account, $service, $video->url, $video->mime_type) ?? throw $this->mediaUploadFailed(),
+        ];
+
+        $alt = $video->altTextFor(Platform::Bluesky);
+
+        if (blank($alt)) {
+            return $embed;
+        }
+
+        return [...$embed, 'alt' => $alt];
+    }
+
+    private function mediaUploadFailed(): BlueskyPublishException
+    {
+        return new BlueskyPublishException(
+            userMessage: 'Media upload to Bluesky failed. Please try again.',
+            category: ErrorCategory::ServerError,
+        );
+    }
+
+    /**
+     * A reply points at the thread's first post (root) and the post it answers
+     * (parent), each as a strong ref (uri + cid).
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @param  array<string, mixed>  $parent
+     * @param  array<string, mixed>  $root
+     * @return array{id: string, url: string, uri: string, cid: string}
+     */
+    private function publishReply(SocialAccount $account, string $service, string $text, Collection $media, array $parent, array $root): array
+    {
+        $record = [
+            '$type' => BlueskyLexicon::FEED_POST,
+            'text' => $text,
+            'createdAt' => now()->toIso8601ZuluString(),
+            'reply' => [
+                'root' => ['uri' => (string) data_get($root, 'uri'), 'cid' => (string) data_get($root, 'cid')],
+                'parent' => ['uri' => (string) data_get($parent, 'uri'), 'cid' => (string) data_get($parent, 'cid')],
+            ],
+        ];
+
+        $embed = $this->mediaEmbed($account, $service, $media);
+
+        if ($embed !== null) {
+            $record['embed'] = $embed;
+        }
+
+        $facets = $this->parseFacets($text);
+
+        if ($facets !== []) {
+            $record['facets'] = $facets;
+        }
+
+        return $this->createPostRecord($account, $service, $record);
+    }
+
+    /**
+     * @param  array<string, mixed>  $record
+     * @return array{id: string, url: string, uri: string, cid: string}
+     */
+    private function createPostRecord(SocialAccount $account, string $service, array $record): array
+    {
         $response = $this->socialHttp()->withToken($account->access_token)
-            ->post("{$service}/xrpc/".BlueskyLexicon::CREATE_RECORD, [
+            ->post(BlueskyLexicon::xrpc($service, BlueskyLexicon::CREATE_RECORD), [
                 'repo' => $account->platform_user_id,
                 'collection' => BlueskyLexicon::FEED_POST,
                 'record' => $record,
@@ -146,15 +307,14 @@ class BlueskyPublisher
             $this->handleApiError($response);
         }
 
-        $data = $response->json();
-
-        // Extract post ID from URI (at://did/app.bsky.feed.post/xxx)
-        $uri = data_get($data, 'uri');
+        $uri = (string) data_get($response->json(), 'uri');
         $postId = basename($uri);
 
         return [
             'id' => $postId,
             'url' => $this->buildPostUrl($account->username, $postId),
+            'uri' => $uri,
+            'cid' => (string) data_get($response->json(), 'cid'),
         ];
     }
 
@@ -192,6 +352,31 @@ class BlueskyPublisher
     }
 
     /**
+     * @return array<string, mixed>
+     */
+    private function uploadImage(SocialAccount $account, string $service, MediaItem $image): array
+    {
+        $tempFile = MediaDownload::toTempFile($image->url, 'bsky_blob_');
+
+        if (blank($tempFile)) {
+            throw $this->mediaUploadFailed();
+        }
+
+        $blob = $this->uploadBlob($account, $service, $tempFile, $image->mime_type);
+
+        if (blank($blob)) {
+            throw $this->mediaUploadFailed();
+        }
+
+        return $blob;
+    }
+
+    private function safeHttp(): SafeHttpFetcher
+    {
+        return app(SafeHttpFetcher::class);
+    }
+
+    /**
      * Download the card's og:image and upload it as a blob for the thumb.
      * Returns null (card renders without a thumbnail) when there is no image or
      * the upload fails. A JPEG hint routes it through the image optimizer, which
@@ -203,28 +388,26 @@ class BlueskyPublisher
             return null;
         }
 
-        try {
-            app(SafeHttpFetcher::class)->guardAgainstSsrf($card->imageUrl);
-        } catch (RuntimeException) {
+        $tempFile = $this->downloadCardThumb($card->imageUrl);
+
+        if (blank($tempFile)) {
             return null;
         }
 
-        return $this->uploadBlob($account, $service, $card->imageUrl, 'image/jpeg', self::THUMB_DOWNLOAD_TIMEOUT, followRedirects: false);
+        return $this->uploadBlob($account, $service, $tempFile, 'image/jpeg');
     }
 
-    private function uploadBlob(SocialAccount $account, string $service, string $url, string $mimeType, int $downloadTimeout = self::DOWNLOAD_TIMEOUT, bool $followRedirects = true): ?array
+    /**
+     * Uploads the file as a blob and deletes it, or returns null when Bluesky
+     * refuses it.
+     */
+    private function uploadBlob(SocialAccount $account, string $service, string $tempFile, string $mimeType): ?array
     {
-        $tempFile = $this->downloadToTempFile($url, 'bsky_blob_', $downloadTimeout, $followRedirects);
-
-        if ($tempFile === null) {
-            return null;
-        }
-
         try {
             // Optimize images for Bluesky's 1MB limit (GIFs are passed through untouched).
             if (MediaType::classify($mimeType) === MediaType::Image && ! MediaType::isGif($mimeType)) {
                 $optimizedPath = app(MediaOptimizer::class)->optimizeImage($tempFile, Platform::Bluesky);
-                @unlink($tempFile);
+                File::delete($tempFile);
                 $tempFile = $optimizedPath;
                 $mimeType = 'image/jpeg';
             }
@@ -240,7 +423,7 @@ class BlueskyPublisher
             $response = $this->socialHttp()->withToken($account->access_token)
                 ->withHeaders(['Content-Type' => $mimeType])
                 ->withBody($stream, $mimeType)
-                ->post("{$service}/xrpc/".BlueskyLexicon::UPLOAD_BLOB);
+                ->post(BlueskyLexicon::xrpc($service, BlueskyLexicon::UPLOAD_BLOB));
 
             if (is_resource($stream)) {
                 fclose($stream);
@@ -259,30 +442,22 @@ class BlueskyPublisher
         } catch (Throwable $e) {
             Log::error('Bluesky blob upload exception', [
                 'error' => $e->getMessage(),
-                'url' => $url,
             ]);
 
             return null;
         } finally {
-            @unlink($tempFile);
+            File::delete($tempFile);
         }
     }
 
     /**
-     * Download a remote media file to a temp file. Returns the temp path, or
-     * null (after cleaning up) if the temp file can't be created, the download
-     * fails, or the downloaded file is empty.
-     *
-     * $followRedirects defaults to true for the media/video paths, which
-     * download from our own storage/CDN URLs. The card thumb path passes
-     * false because the source is an attacker-influenceable og:image that
-     * was only guarded against SSRF on its original URL — a redirect on that
-     * hop must not be followed without re-guarding, so it is simply not
-     * followed at all (the thumb degrades to null instead).
+     * The card thumb is an attacker-influenceable og:image, so it goes through
+     * SafeHttpFetcher (SSRF guard with the address pinned, no redirects, the
+     * image size cap) and any failure leaves the card without a thumbnail.
      */
-    private function downloadToTempFile(string $url, string $prefix, int $timeoutSeconds = self::DOWNLOAD_TIMEOUT, bool $followRedirects = true): ?string
+    private function downloadCardThumb(string $url): ?string
     {
-        $tempFile = tempnam(sys_get_temp_dir(), $prefix);
+        $tempFile = tempnam(sys_get_temp_dir(), 'bsky_thumb_');
 
         if ($tempFile === false) {
             Log::error('Bluesky could not create temp file for download', ['url' => $url]);
@@ -291,28 +466,25 @@ class BlueskyPublisher
         }
 
         try {
-            $options = ['sink' => $tempFile];
+            $safeHttp = $this->safeHttp();
 
-            if (! $followRedirects) {
-                $options['allow_redirects'] = false;
-            }
-
-            $response = Http::withOptions($options)->timeout($timeoutSeconds)->get($url);
+            $response = $safeHttp
+                ->limitTransfer($safeHttp->guardedRequest($url, followRedirects: false), MediaType::Image->maxSizeInBytes(), timeoutSeconds: self::THUMB_DOWNLOAD_TIMEOUT)
+                ->sink($tempFile)
+                ->get($url);
 
             if ($response->failed()) {
-                throw new Exception('HTTP '.$response->status());
+                throw new Exception("HTTP {$response->status()}");
             }
 
-            $size = filesize($tempFile);
-
-            if ($size === false || $size === 0) {
+            if (File::size($tempFile) === 0) {
                 throw new Exception('downloaded file is empty');
             }
 
             return $tempFile;
         } catch (Throwable $e) {
             Log::error('Bluesky media download failed', ['url' => $url, 'error' => $e->getMessage()]);
-            @unlink($tempFile);
+            File::delete($tempFile);
 
             return null;
         }
@@ -331,19 +503,21 @@ class BlueskyPublisher
      *   4. poll app.bsky.video.getJobStatus until the blob is ready,
      *      retrying the whole upload a few times on a transient transcode failure.
      *
-     * Returns null on any failure so the post still publishes as text rather
-     * than crashing the whole job (mirrors uploadBlob()).
+     * Returns null on other failures so mediaEmbed stops publication. Only a
+     * link preview thumbnail may be omitted when its upload fails.
+     *
+     * @throws BlueskyPublishException when the account email is unconfirmed.
      */
     private function uploadVideo(SocialAccount $account, string $service, string $url, ?string $mimeType): ?array
     {
-        $tempFile = $this->downloadToTempFile($url, 'bsky_video_');
+        $tempFile = MediaDownload::toTempFile($url, 'bsky_video_');
 
-        if ($tempFile === null) {
+        if (blank($tempFile)) {
             return null;
         }
 
         try {
-            $fileSize = filesize($tempFile);
+            $fileSize = File::size($tempFile);
 
             // Skip oversized files rather than burning an upload the service will reject.
             if ($fileSize > (int) config('trypost.platforms.bluesky.video_max_bytes')) {
@@ -375,8 +549,7 @@ class BlueskyPublisher
 
             // Bound the whole upload+poll+retry flow to a wall-clock budget that
             // stays under the queue job timeout: a stuck transcode must give up
-            // and let the post publish as text, not run the worker to its
-            // timeout (which would drop the post entirely on a $tries=1 job).
+            // and fail publication instead of running the worker to its timeout.
             $deadline = now()->addSeconds(self::VIDEO_PROCESSING_BUDGET);
 
             // The transcoder occasionally fails a job transiently
@@ -398,6 +571,8 @@ class BlueskyPublisher
             }
 
             return null;
+        } catch (BlueskyPublishException $e) {
+            throw $e;
         } catch (Throwable $e) {
             Log::error('Bluesky video upload exception', [
                 'error' => $e->getMessage(),
@@ -406,7 +581,7 @@ class BlueskyPublisher
 
             return null;
         } finally {
-            @unlink($tempFile);
+            File::delete($tempFile);
         }
     }
 
@@ -425,9 +600,9 @@ class BlueskyPublisher
         }
 
         [$contentType, $extension] = $this->videoUploadFormat($mimeType);
-        $videoService = (string) config('trypost.platforms.bluesky.video_service');
+        $videoService = config('trypost.platforms.bluesky.video_service');
         $name = bin2hex(random_bytes(8)).'.'.$extension;
-        $uploadUrl = "{$videoService}/xrpc/".BlueskyLexicon::VIDEO_UPLOAD
+        $uploadUrl = BlueskyLexicon::xrpc($videoService, BlueskyLexicon::VIDEO_UPLOAD)
             .'?did='.rawurlencode($account->platform_user_id).'&name='.rawurlencode($name);
 
         $response = $this->socialHttp()->withToken($uploadToken)
@@ -442,6 +617,10 @@ class BlueskyPublisher
         // A re-upload of identical bytes returns 409 with the already-finished
         // job, whose blob we can embed directly.
         if ($response->failed() && $response->status() !== 409) {
+            if (BlueskyPublishException::isEmailUnconfirmed($response)) {
+                throw BlueskyPublishException::fromApiResponse($response);
+            }
+
             Log::error('Bluesky video upload failed', [
                 'status' => $response->status(),
                 'body' => $this->redactResponseBody($response->body()),
@@ -476,7 +655,7 @@ class BlueskyPublisher
      */
     private function pollVideoJob(string $statusToken, string $jobId, CarbonInterface $deadline): ?array
     {
-        $statusUrl = (string) config('trypost.platforms.bluesky.video_service').'/xrpc/'.BlueskyLexicon::VIDEO_GET_JOB_STATUS;
+        $statusUrl = BlueskyLexicon::xrpc(config('trypost.platforms.bluesky.video_service'), BlueskyLexicon::VIDEO_GET_JOB_STATUS);
         // Processing usually finishes within seconds. State is checked before
         // sleeping so an already-complete job returns at once. The attempt cap
         // and the wall-clock deadline both bound the loop.
@@ -565,7 +744,7 @@ class BlueskyPublisher
     {
         try {
             $response = $this->socialHttp()->withToken($account->access_token)
-                ->get("{$pds}/xrpc/".BlueskyLexicon::GET_SERVICE_AUTH, [
+                ->get(BlueskyLexicon::xrpc($pds, BlueskyLexicon::GET_SERVICE_AUTH), [
                     'aud' => $aud,
                     'lxm' => $lxm,
                     'exp' => now()->addMinutes(30)->timestamp,
@@ -604,7 +783,7 @@ class BlueskyPublisher
         try {
             $docUrl = null;
             if (str_starts_with($did, 'did:plc:')) {
-                $directory = (string) config('trypost.platforms.bluesky.plc_directory');
+                $directory = config('trypost.platforms.bluesky.plc_directory');
                 $docUrl = "{$directory}/".rawurlencode($did);
             } elseif (str_starts_with($did, 'did:web:')) {
                 // Per the did:web spec, colon-separated segments map to a host
@@ -750,11 +929,11 @@ class BlueskyPublisher
      */
     private function resolveHandleToDid(string $handle): ?string
     {
-        $appView = (string) config('trypost.platforms.bluesky.public_appview');
+        $appView = config('trypost.platforms.bluesky.public_appview');
 
         try {
             $response = $this->socialHttp()->get(
-                "{$appView}/xrpc/".BlueskyLexicon::RESOLVE_HANDLE,
+                BlueskyLexicon::xrpc($appView, BlueskyLexicon::RESOLVE_HANDLE),
                 ['handle' => $handle],
             );
 
@@ -768,7 +947,7 @@ class BlueskyPublisher
 
     private function buildPostUrl(string $handle, string $postId): string
     {
-        $webApp = (string) config('trypost.platforms.bluesky.web_app');
+        $webApp = config('trypost.platforms.bluesky.web_app');
 
         return "{$webApp}/profile/{$handle}/post/{$postId}";
     }

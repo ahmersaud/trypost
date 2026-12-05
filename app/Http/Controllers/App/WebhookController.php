@@ -6,6 +6,7 @@ namespace App\Http\Controllers\App;
 
 use App\Actions\Webhook\CreateWebhook;
 use App\Actions\Webhook\DeleteWebhook;
+use App\Actions\Webhook\ListWebhookLogs;
 use App\Actions\Webhook\ReplayWebhookLog;
 use App\Actions\Webhook\RotateWebhookSecret;
 use App\Actions\Webhook\SendWebhookTest;
@@ -34,7 +35,7 @@ class WebhookController extends Controller
             ->orderByDesc('created_at')
             ->get();
 
-        return Inertia::render('webhooks/Index', [
+        return Inertia::render('app/webhooks/Index', [
             'webhooks' => $webhooks,
         ]);
     }
@@ -43,11 +44,11 @@ class WebhookController extends Controller
     {
         $this->authorize('view', $webhook);
 
-        return Inertia::render('webhooks/Show', [
+        return Inertia::render('app/webhooks/Show', [
             'webhook' => $webhook->makeVisible('signing_secret'),
             'logs' => Inertia::scroll(
-                fn () => $webhook->logs()->orderByDesc('created_at')->paginate((int) config('app.pagination.default')),
-            ),
+                fn () => ListWebhookLogs::execute($webhook)->paginate((int) config('app.pagination.default')),
+            )->matchOn('data.id'),
         ]);
     }
 
@@ -64,9 +65,6 @@ class WebhookController extends Controller
                 'endpoint' => $e->getMessage(),
             ]);
         }
-
-        session()->flash('flash.banner', __('webhooks.flash.created'));
-        session()->flash('flash.bannerStyle', 'success');
 
         return redirect()->route('app.webhooks.show', $webhook);
     }

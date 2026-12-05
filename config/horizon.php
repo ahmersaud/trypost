@@ -35,18 +35,6 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Horizon Allowed Emails
-    |--------------------------------------------------------------------------
-    |
-    | This is a comma-separated list of email addresses that are allowed to
-    | access Horizon in non-local environments. Leave empty to deny all.
-    |
-    */
-
-    'allowed_emails' => env('HORIZON_ALLOWED_EMAILS', ''),
-
-    /*
-    |--------------------------------------------------------------------------
     | Horizon Path
     |--------------------------------------------------------------------------
     |
@@ -241,21 +229,6 @@ return [
             'nice' => 0,
         ],
 
-        'ai-assistant' => [
-            'connection' => 'redis',
-            'queue' => ['ai'],
-            'balance' => 'auto',
-            'autoScalingStrategy' => 'time',
-            'minProcesses' => 1,
-            'maxProcesses' => 2,
-            'timeout' => 930,
-            'maxTime' => 0,
-            'maxJobs' => 0,
-            'memory' => 512,
-            'tries' => 1,
-            'nice' => 0,
-        ],
-
         'webhooks' => [
             'connection' => 'redis',
             'queue' => ['webhooks'],
@@ -267,6 +240,66 @@ return [
             'maxTime' => 0,
             'maxJobs' => 0,
             'memory' => 256,
+            'tries' => 1,
+            'nice' => 0,
+        ],
+
+        'analytics' => [
+            'connection' => 'redis',
+            'queue' => ['analytics'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'time',
+            'minProcesses' => 1,
+            'maxProcesses' => 2,
+            'timeout' => 630,
+            'maxTime' => 0,
+            'maxJobs' => 0,
+            'memory' => 256,
+            'tries' => 1,
+            'nice' => 0,
+        ],
+
+        'media-imports' => [
+            'connection' => 'redis',
+            'queue' => ['media-imports'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'time',
+            'minProcesses' => 1,
+            'maxProcesses' => 2,
+            'timeout' => 630,
+            'maxTime' => 0,
+            'maxJobs' => 0,
+            'memory' => 256,
+            'tries' => 1,
+            'nice' => 0,
+        ],
+
+        'media-adoption' => [
+            'connection' => 'redis',
+            'queue' => ['media-adoption'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'size',
+            'minProcesses' => 1,
+            'maxProcesses' => 2,
+            'timeout' => 630,
+            'maxTime' => 0,
+            'maxJobs' => 0,
+            'memory' => 256,
+            'tries' => 1,
+            'nice' => 0,
+        ],
+
+        'rss-feeds' => [
+            'connection' => 'redis',
+            'queue' => ['rss-feeds'],
+            'balance' => 'auto',
+            'autoScalingStrategy' => 'time',
+            'minProcesses' => 1,
+            'maxProcesses' => 2,
+            'timeout' => 60,
+            'maxTime' => 0,
+            'maxJobs' => 0,
+            'memory' => 128,
             'tries' => 1,
             'nice' => 0,
         ],
@@ -286,13 +319,31 @@ return [
                 'balanceCooldown' => 3,
             ],
 
-            'ai-assistant' => [
-                'maxProcesses' => 5,
+            'webhooks' => [
+                'maxProcesses' => 3,
                 'balanceMaxShift' => 1,
                 'balanceCooldown' => 3,
             ],
 
-            'webhooks' => [
+            'analytics' => [
+                'maxProcesses' => 4,
+                'balanceMaxShift' => 1,
+                'balanceCooldown' => 3,
+            ],
+
+            'media-imports' => [
+                'maxProcesses' => 4,
+                'balanceMaxShift' => 1,
+                'balanceCooldown' => 3,
+            ],
+
+            'media-adoption' => [
+                'maxProcesses' => (int) env('HORIZON_MEDIA_ADOPTION_PROCESSES', 20),
+                'balanceMaxShift' => 5,
+                'balanceCooldown' => 1,
+            ],
+
+            'rss-feeds' => [
                 'maxProcesses' => 3,
                 'balanceMaxShift' => 1,
                 'balanceCooldown' => 3,
@@ -308,11 +359,23 @@ return [
                 'maxProcesses' => 3,
             ],
 
-            'ai-assistant' => [
+            'webhooks' => [
+                'maxProcesses' => 1,
+            ],
+
+            'analytics' => [
+                'maxProcesses' => 1,
+            ],
+
+            'media-imports' => [
+                'maxProcesses' => 1,
+            ],
+
+            'media-adoption' => [
                 'maxProcesses' => 2,
             ],
 
-            'webhooks' => [
+            'rss-feeds' => [
                 'maxProcesses' => 1,
             ],
         ],

@@ -1,20 +1,82 @@
 import dayjs from '@/dayjs';
 import { activeLocale } from '@/language';
+import { formatFullNumber } from '@/lib/utils';
+import { timeFormat, userTimezone } from '@/preferences';
+import type { DateRange } from '@/types/analytics';
 
 /**
  * A dayjs instance bound to the current language. `dayjs.locale()` is global and
  * not reactive, so reading the ref here is what makes a computed re-run when the
  * language changes instead of serving the previous one from cache.
  */
-const localized = (value?: dayjs.ConfigType) => dayjs(value).locale(activeLocale.value.toLowerCase());
+const localized = (value?: dayjs.ConfigType) =>
+    dayjs(value).locale(activeLocale.value.toLowerCase());
 
 /**
- * Obtém o timezone do usuário
- * Tenta pegar do Inertia page props primeiro, senão usa o timezone do browser
+ * The dayjs token for a clock time in the user's chosen format. Every time the
+ * app shows goes through here, so the Preferences setting reaches all of them.
  */
-function getUserTimezone(): string {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone;
-}
+const timeToken = (): string =>
+    timeFormat.value === '12h' ? 'h:mm A' : 'HH:mm';
+
+/** The signed-in user's time zone (`users.timezone`), never the browser's. */
+const getUserTimezone = (): string => userTimezone.value;
+
+/**
+ * Now as a wall clock in the user's zone, parsed like `localized(value)`, so a
+ * local datetime compares against it in the same zone.
+ */
+const userNow = () =>
+    localized(dayjs().tz(getUserTimezone()).format('YYYY-MM-DDTHH:mm:ss'));
+
+/** A period's first day with only what its last day does not already say. */
+const rangeStart = (range: DateRange): string => {
+    const start = localized(range.start);
+    const end = localized(range.end);
+
+    if (start.year() !== end.year()) {
+        return start.format('D MMM YYYY');
+    }
+
+    if (start.month() !== end.month()) {
+        return start.format('D MMM');
+    }
+
+    return start.format('D');
+};
+
+/** A period with its last day in full: "25 – 31 Oct 2026", or the day alone when it is one day. */
+const dayMonthYearRange = (range: DateRange): string => spanOf(range, 'D MMM YYYY');
+
+/** A period ending on its last day in `endFormat`, the day alone when the period is one day. */
+const spanOf = (range: DateRange, endFormat: string): string => {
+    const end = localized(range.end).format(endFormat);
+
+    if (range.start === range.end) {
+        return end;
+    }
+
+    return `${rangeStart(range)} – ${end}`;
+};
+
+/** Whether a period starts and ends in the year `other` ends in. */
+const withinYearOf = (range: DateRange, other: DateRange): boolean => {
+    const year = localized(other.end).year();
+
+    return localized(range.start).year() === year && localized(range.end).year() === year;
+};
+
+/**
+ * `{ year: 'numeric' }` when the instant falls in another year than now, in
+ * that zone, so an `Intl` date shows the year only when it is not obvious.
+ */
+const yearUnlessCurrent = (
+    instant: dayjs.Dayjs,
+    timezone: string,
+): Intl.DateTimeFormatOptions =>
+    instant.tz(timezone).year() === dayjs().tz(timezone).year()
+        ? {}
+        : { year: 'numeric' };
 
 /** Resolve scheduled local datetime for platform previews, else now. */
 const resolvePreviewPostedAt = (postedAt?: string | null) => {
@@ -25,17 +87,46 @@ const resolvePreviewPostedAt = (postedAt?: string | null) => {
         }
     }
 
-    return localized();
-};
-
-/** X / Bluesky style: `4:21 PM · Aug 5, 2026` (locale-aware). */
-const formatAbsolutePreviewPostedAt = (postedAt?: string | null) => {
-    const instant = resolvePreviewPostedAt(postedAt);
-
-    return `${instant.format('LT')} · ${instant.format('ll')}`;
+    return userNow();
 };
 
 export default {
+    timeToken,
+
+    /**
+     * A wall-clock "HH:mm" (a posting slot, a picked time) in the user's format.
+     */
+    formatClockTime(time: string): string {
+        return localized(`2000-01-01T${time}`).format(timeToken());
+    },
+
+    /**
+     * The label of an hour option ("00"–"23") in a time picker: "09" on a
+     * 24-hour clock, "9 AM" on a 12-hour one.
+     */
+    formatHourOption(hour: string): string {
+        return timeFormat.value === '12h'
+            ? localized(`2000-01-01T${hour}:00`).format('h A')
+            : hour;
+    },
+
+    /**
+     * The hour part of a split hour/minute picker: "09" or "9". Pair it with
+     * `formatMeridiem` after the minutes on a 12-hour clock.
+     */
+    formatHourPart(hour: string): string {
+        return timeFormat.value === '12h'
+            ? localized(`2000-01-01T${hour}:00`).format('h')
+            : hour;
+    },
+
+    /** "AM" / "PM" for an hour on a 12-hour clock, empty on a 24-hour one. */
+    formatMeridiem(hour: string): string {
+        return timeFormat.value === '12h'
+            ? localized(`2000-01-01T${hour}:00`).format('A')
+            : '';
+    },
+
     formatDate(date: string | null | undefined) {
         if (!date) return '-';
         return dayjs.utc(date).tz(getUserTimezone()).format('LL');
@@ -54,12 +145,30 @@ export default {
         return dayjs.utc(date).format('LL');
     },
 
+    /** A card's expiry as cards print it: `MM/YYYY`. */
+    formatCardExpiry(month: number, year: number): string {
+        return dayjs(`${year}-${month}`, 'YYYY-M').format('MM/YYYY');
+    },
+
     formatDateTime(date: string | null | undefined) {
         if (!date) {
             return '—';
         }
 
-        return dayjs.utc(date).tz(getUserTimezone()).format('LLL');
+        return dayjs
+            .utc(date)
+            .tz(getUserTimezone())
+            .locale(activeLocale.value.toLowerCase())
+            .format(`LL ${timeToken()}`);
+    },
+
+    formatDateShort(date: string | null | undefined) {
+        if (!date) return '—';
+        return dayjs
+            .utc(date)
+            .tz(getUserTimezone())
+            .locale(activeLocale.value.toLowerCase())
+            .format('D MMM');
     },
 
     /**
@@ -71,7 +180,39 @@ export default {
             return '—';
         }
 
-        return dayjs(date).format('lll');
+        return dayjs(date).format(`ll ${timeToken()}`);
+    },
+
+    /**
+     * A local datetime as short month + day + clock time ("Oct 1, 00:47"), with
+     * the year only when it is not the current one.
+     */
+    formatLocalMonthDayTime(value: string): string {
+        const instant = localized(value);
+        const day = new Intl.DateTimeFormat(activeLocale.value, {
+            month: 'short',
+            day: 'numeric',
+            ...(instant.year() === userNow().year() ? {} : { year: 'numeric' }),
+        }).format(instant.toDate());
+
+        return `${day}, ${instant.format(timeToken())}`;
+    },
+
+    /**
+     * Weekday + month + day of a UTC instant in an explicit time zone, in the
+     * active locale's order ("Thursday, October 29"), with the year only when
+     * it is not the current one.
+     */
+    formatWeekdayMonthDay(date: string, timezone: string): string {
+        const instant = dayjs.utc(date);
+
+        return new Intl.DateTimeFormat(activeLocale.value, {
+            weekday: 'long',
+            month: 'long',
+            day: 'numeric',
+            ...yearUnlessCurrent(instant, timezone),
+            timeZone: timezone,
+        }).format(instant.toDate());
     },
 
     /**
@@ -82,44 +223,69 @@ export default {
             return '—';
         }
 
-        return dayjs(date).format('LL');
+        return localized(date).format('LL');
     },
 
     /**
      * Short day + month for chart axes (day-first so locales keep natural order).
      */
     formatMonthDay(date: string | Date) {
-        return dayjs(date).format('D MMM');
+        return localized(date).format('D MMM');
+    },
+
+    /** A weekday by its number (0 = Sunday), short: "Mon". */
+    formatShortWeekday(weekday: number) {
+        return localized().day(weekday).format('ddd');
+    },
+
+    formatDayMonthYear(date: string | Date) {
+        return localized(date).format('D MMM YYYY');
+    },
+
+    /**
+     * A period as Insights prints it, naming its month and year once when both
+     * ends share them: "25 – 31 Oct 2026", "28 Sep – 4 Oct 2026",
+     * "28 Dec 2025 – 3 Jan 2026".
+     */
+    formatDayMonthYearRange(range: DateRange): string {
+        return dayMonthYearRange(range);
+    },
+
+    /**
+     * The period compared with `current`, without the year when it falls in
+     * the same one: "18 – 24 Oct" next to "25 – 31 Oct 2026".
+     */
+    formatComparedRange(
+        range: DateRange,
+        current: DateRange,
+    ): string {
+        if (!withinYearOf(range, current)) {
+            return dayMonthYearRange(range);
+        }
+
+        return spanOf(range, 'D MMM');
     },
 
     /**
      * Short month + day + year for chart tooltips (locale-aware via L).
      */
     formatMonthDayYear(date: string | Date) {
-        return dayjs(date).format('L');
+        return localized(date).format('L');
     },
 
-    formatXPreview(postedAt?: string | null) {
-        return formatAbsolutePreviewPostedAt(postedAt);
-    },
-
-    formatBlueskyPreview(postedAt?: string | null) {
-        return formatAbsolutePreviewPostedAt(postedAt);
-    },
-
-    formatMastodonPreview(postedAt?: string | null) {
-        return resolvePreviewPostedAt(postedAt).format('lll');
+    formatPreviewDate(postedAt?: string | null) {
+        return resolvePreviewPostedAt(postedAt).format('ll');
     },
 
     /**
      * @param justNowLabel Localized fallback when no schedule is set (e.g. common.just_now).
      */
-    formatFacebookPreview(postedAt?: string | null, justNowLabel?: string) {
-        if (! postedAt && justNowLabel) {
+    formatPreviewPostedAt(postedAt?: string | null, justNowLabel?: string) {
+        if (!postedAt && justNowLabel) {
             return justNowLabel;
         }
 
-        return resolvePreviewPostedAt(postedAt).fromNow();
+        return resolvePreviewPostedAt(postedAt).from(userNow());
     },
 
     /**
@@ -128,18 +294,58 @@ export default {
     formatDiscordPreview(postedAt?: string | null, todayLabel?: string) {
         const instant = resolvePreviewPostedAt(postedAt);
 
-        if (instant.isSame(dayjs(), 'day')) {
+        if (instant.isSame(userNow(), 'day')) {
             return todayLabel
-                ? `${todayLabel} · ${instant.format('LT')}`
-                : instant.format('LT');
+                ? `${todayLabel} · ${instant.format(timeToken())}`
+                : instant.format(timeToken());
         }
 
-        return instant.format('lll');
+        return instant.format(`ll ${timeToken()}`);
     },
 
     formatTime(date: string | null | undefined) {
         if (!date) return '-';
-        return dayjs.utc(date).tz(getUserTimezone()).format('HH:mm');
+        return dayjs.utc(date).tz(getUserTimezone()).format(timeToken());
+    },
+
+    /**
+     * Local time (e.g. "4:21 PM") of a UTC instant in an explicit time zone.
+     */
+    formatTimeInTimezone(date: string, timezone: string) {
+        return dayjs
+            .utc(date)
+            .tz(timezone)
+            .locale(activeLocale.value.toLowerCase())
+            .format(timeToken());
+    },
+
+    /**
+     * Short month and day in the active locale's order, then the time ("Oct 1,
+     * 4:21 PM", "1 de out., 16:21") of a UTC instant in an explicit time zone,
+     * with the year only when it is not the current one.
+     */
+    formatMonthDayTimeInTimezone(date: string, timezone: string): string {
+        const instant = dayjs.utc(date);
+        const day = new Intl.DateTimeFormat(activeLocale.value, {
+            month: 'short',
+            day: 'numeric',
+            ...yearUnlessCurrent(instant, timezone),
+            timeZone: timezone,
+        }).format(instant.toDate());
+
+        return `${day}, ${this.formatTimeInTimezone(date, timezone)}`;
+    },
+
+    /**
+     * Date and time (e.g. "October 1, 2026 4:21 PM") of a UTC instant in an
+     * explicit time zone.
+     */
+    formatDateTimeInTimezone(date: string, timezone: string) {
+        return dayjs
+            .utc(date)
+            .tz(timezone)
+            .locale(activeLocale.value.toLowerCase())
+            .format(`LL ${timeToken()}`);
     },
 
     formatDateTimeForApi(date: string) {
@@ -156,12 +362,13 @@ export default {
         return dayjs.utc(date).tz(getUserTimezone());
     },
 
+    /** Whether a UTC instant is behind now, compared as instants (the zone does not matter). */
+    hasPassed(date: string) {
+        return dayjs.utc(date).isBefore(dayjs());
+    },
+
     diffForHumans(date: string) {
-        const localDate = dayjs
-            .utc(date)
-            .tz(getUserTimezone())
-            .format('YYYY-MM-DD HH:mm:ss');
-        return dayjs().to(dayjs(localDate));
+        return dayjs().to(dayjs.utc(date));
     },
 
     formatTimelineDate(dateStr: string) {
@@ -228,7 +435,11 @@ export default {
      * @returns String formatada (ex: "Fev/2025")
      */
     formatMonthYear(month: number, year: number): string {
-        return dayjs(new Date(year, month - 1, 1)).format('MMM YYYY');
+        return localized(new Date(year, month - 1, 1)).format('MMM YYYY');
+    },
+
+    formatShortMonth(month: number): string {
+        return localized(new Date(2026, month - 1, 1)).format('MMM');
     },
 
     formatAge(birthDate: string): string {
@@ -256,28 +467,24 @@ export default {
     },
 
     /**
-     * Formata a data de build da aplicação no timezone do usuário
-     * @param date - Data/hora em ISO string (UTC)
-     * @returns String formatada (ex: "31/12/2025 14:25")
+     * When the app was built, short enough for one sidebar line, in the user's
+     * zone and language, always with dots: "26.11.2026 14:32" in pt-BR,
+     * "11.26.2026 2:32 PM" in en.
      */
     formatBuildDate(date: string): string {
-        return dayjs.utc(date).tz(getUserTimezone()).format('L LT');
+        return dayjs
+            .utc(date)
+            .tz(getUserTimezone())
+            .locale(activeLocale.value.toLowerCase())
+            .format(`L ${timeToken()}`)
+            .replace(/[/-]/g, '.');
     },
 
-    /**
-     * Obtém o timezone do usuário
-     * Tenta pegar do Inertia page props primeiro, senão usa o timezone do browser
-     * @returns Timezone do usuário
-     */
+    /** The signed-in user's time zone (`users.timezone`), never the browser's. */
     getUserTimezone,
 
-    /**
-     * Abreviação do timezone do usuário para exibição (ex.: "GMT-3")
-     * @returns Abreviação do timezone
-     */
-    getTimezoneAbbr(): string {
-        return dayjs().format('z');
-    },
+    /** Now as a wall clock in the user's zone, never the browser clock. */
+    userNow,
 
     /**
      * Formata uma data para o formato YYYY-MM-DD (usado em DatePicker)
@@ -297,38 +504,53 @@ export default {
      */
     formatUtcForDateTimeLocalInput(date: string | null | undefined): string {
         if (!date) return '';
-        return dayjs.utc(date).tz(getUserTimezone()).format('YYYY-MM-DDTHH:mm:00');
+        return dayjs
+            .utc(date)
+            .tz(getUserTimezone())
+            .format('YYYY-MM-DDTHH:mm:00');
     },
 
     /**
-     * Inverso de `formatUtcForDateTimeLocalInput`: recebe uma string vinda de um
-     * input `datetime-local` (no timezone do usuário) e devolve uma ISO 8601 em
-     * UTC pronta para enviar à API. Retorna `null` quando não houver data.
-     * @param date - String do input (YYYY-MM-DDTHH:mm[:ss]) ou nulo
-     * @returns ISO 8601 em UTC (ex.: 2026-05-19T19:40:00Z) ou null
+     * The "YYYY-MM-DDTHH:mm" wall clock of a UTC instant in a zone.
      */
-    formatLocalDateTimeForApi(date: string | null | undefined): string | null {
-        if (!date) return null;
-        return dayjs.tz(date, getUserTimezone()).utc().format();
+    utcToWallClock(value: string, timezone: string): string {
+        return dayjs.utc(value).tz(timezone).format('YYYY-MM-DDTHH:mm');
     },
 
     /**
-     * Formata minutos para formato legível
-     * @param minutes - Número de minutos
-     * @returns String formatada (ex: "1h", "1h 41min", "30min")
+     * The next full hour in a zone, as a "YYYY-MM-DDTHH:mm" wall clock.
      */
-    formatMinutes(minutes: number): string {
-        const duration = dayjs.duration(minutes, 'minutes');
-        const h = duration.hours();
-        const m = duration.minutes();
+    nextFullHour(timezone: string): string {
+        return dayjs()
+            .tz(timezone)
+            .add(1, 'hour')
+            .startOf('hour')
+            .format('YYYY-MM-DDTHH:mm');
+    },
 
-        if (h > 0 && m > 0) {
-            return `${h}h ${m}min`;
+    /**
+     * The UTC instant (ISO 8601) of a "YYYY-MM-DDTHH:mm" wall clock in a zone.
+     */
+    wallClockToUtc(value: string, timezone: string): string {
+        return dayjs.tz(value, timezone).utc().format();
+    },
+
+    /**
+     * Format a span of minutes in its largest fitting unit: minutes under an
+     * hour, hours under two days, then days (e.g. "45 min", "26 h", "3 days").
+     */
+    formatElapsedMinutes(minutes: number): string {
+        const elapsed = dayjs.duration(minutes, 'minutes');
+
+        if (elapsed.asHours() < 1) {
+            return `${formatFullNumber(Math.round(elapsed.asMinutes()))} min`;
         }
-        if (h > 0) {
-            return `${h}h`;
+
+        if (elapsed.asDays() < 2) {
+            return `${formatFullNumber(Math.round(elapsed.asHours()))} h`;
         }
-        return `${m}min`;
+
+        return `${formatFullNumber(Math.round(elapsed.asDays()))} days`;
     },
 
     /**

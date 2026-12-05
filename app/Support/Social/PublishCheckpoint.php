@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace App\Support\Social;
 
+use Carbon\CarbonImmutable;
+
 /**
  * Shared keys and readers for in-flight publish checkpoints on
- * PostPlatform.error_context. Used by the publishers, the TikTok
- * derivative cleaner, and posts:retry.
+ * posts.error_context. Used by the publishers, the TikTok
+ * derivative cleaner, and RetryFailedPost.
  */
 final class PublishCheckpoint
 {
@@ -15,11 +17,17 @@ final class PublishCheckpoint
 
     public const string TIKTOK_STATUS = 'tiktok_status';
 
+    public const string TIKTOK_INIT_AT = 'tiktok_init_at';
+
     public const string TIKTOK_DERIVATIVE_PATHS = 'tiktok_derivative_paths';
 
     public const string INSTAGRAM_WORKFLOW = 'instagram_workflow';
 
     public const string INSTAGRAM_STATUS = 'instagram_status';
+
+    public const string INSTAGRAM_COMMENT_PENDING = 'instagram_comment_pending';
+
+    public const string X_MEDIA = 'x_media';
 
     /**
      * @param  array<string, mixed>|null  $context
@@ -29,6 +37,22 @@ final class PublishCheckpoint
         $value = data_get($context, self::TIKTOK_PUBLISH_ID);
 
         return is_string($value) && $value !== '' ? $value : null;
+    }
+
+    /**
+     * When TikTok accepted the publish, which the status checks are timed from.
+     *
+     * @param  array<string, mixed>|null  $context
+     */
+    public static function tiktokInitAt(?array $context): ?CarbonImmutable
+    {
+        $value = data_get($context, self::TIKTOK_INIT_AT);
+
+        if (blank($value) || ! is_string($value)) {
+            return null;
+        }
+
+        return rescue(fn (): CarbonImmutable => CarbonImmutable::parse($value), null, report: false);
     }
 
     /**
@@ -60,7 +84,26 @@ final class PublishCheckpoint
     {
         $workflow = data_get($context, self::INSTAGRAM_WORKFLOW);
 
-        return is_array($workflow) && $workflow !== [] ? $workflow : null;
+        if (! is_array($workflow)) {
+            return null;
+        }
+
+        return filled($workflow) ? $workflow : null;
+    }
+
+    /**
+     * A first comment was sent and Instagram never confirmed it: it is still
+     * pending and no comment id was checkpointed after the post.
+     *
+     * @param  array<string, mixed>|null  $context
+     */
+    public static function instagramCommentIsUnconfirmed(?array $context): bool
+    {
+        if (data_get($context, self::INSTAGRAM_COMMENT_PENDING) !== true) {
+            return false;
+        }
+
+        return blank(data_get($context, [ThreadProgress::KEY, 1, 'id']));
     }
 
     /**
@@ -71,5 +114,25 @@ final class PublishCheckpoint
         $value = data_get($context, self::INSTAGRAM_STATUS);
 
         return is_string($value) && $value !== '' ? $value : null;
+    }
+
+    /**
+     * X media ids already uploaded for this target, keyed by media item id.
+     *
+     * @param  array<string, mixed>|null  $context
+     * @return array<string, string>
+     */
+    public static function xMedia(?array $context): array
+    {
+        $media = data_get($context, self::X_MEDIA);
+
+        if (! is_array($media)) {
+            return [];
+        }
+
+        return array_filter(
+            array_map(fn (mixed $id): ?string => is_scalar($id) && (string) $id !== '' ? (string) $id : null, $media),
+            fn (?string $id): bool => $id !== null,
+        );
     }
 }

@@ -1,177 +1,327 @@
 <script setup lang="ts">
+import { CalendarDate, getLocalTimeZone, type DateValue } from "@internationalized/date"
+import { createReusableTemplate, unrefElement } from "@vueuse/core"
 import type { DateRange } from "reka-ui"
-import type { Ref } from "vue"
-import {
-  CalendarDate,
-  getLocalTimeZone,
-} from "@internationalized/date"
-import { IconCalendar } from "@tabler/icons-vue"
-import { trans } from "laravel-vue-i18n"
-import { computed, nextTick, ref, watch } from "vue"
-import { useWindowSize } from "@vueuse/core"
+import { computed, ref, shallowRef, useTemplateRef, watch } from "vue"
+import BottomSheet from "@/components/app/BottomSheet.vue"
 import { Button } from "@/components/ui/button"
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover"
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { RangeCalendar } from "@/components/ui/range-calendar"
-import { useCalendarLocale } from "@/composables/useCalendarLocale"
-import { cn } from "@/lib/utils"
+import { useBelowBreakpoint } from "@/composables/app/useBreakpoint"
+import { useCalendarLocale } from "@/composables/app/useCalendarLocale"
+import date from "@/date"
 import dayjs from "@/dayjs"
+import { filled, transform } from "@/lib/helpers"
 
-const props = defineProps<{
-  modelValue: { start: Date, end: Date }
-  triggerClass?: string
-}>()
+type Days = { start: Date, end: Date }
+type CalendarDays = { start: CalendarDate, end: CalendarDate }
+type Side = "start" | "end"
+type Preset = { key: string, days: () => CalendarDays }
 
-const emit = defineEmits<{
-  'update:modelValue': [value: { start: Date, end: Date }]
-}>()
-
-const calendarLocale = useCalendarLocale()
-
-const toCalendarDate = (dateValue: Date) => {
-  return new CalendarDate(
-    dateValue.getFullYear(),
-    dateValue.getMonth() + 1,
-    dateValue.getDate(),
-  )
-}
-
-const toDate = (calendarDate: any) => {
-  if (!calendarDate) return new Date()
-  return calendarDate.toDate(getLocalTimeZone())
-}
-
-const value = ref({
-  start: toCalendarDate(props.modelValue.start),
-  end: toCalendarDate(props.modelValue.end),
-}) as Ref<DateRange>
-
-const isUpdating = ref(false)
-const isOpen = ref(false)
-const { width } = useWindowSize()
-const numberOfMonths = computed(() => width.value < 640 ? 1 : 2)
-
-const range = (start: dayjs.Dayjs, end: dayjs.Dayjs) => ({
-  start: toCalendarDate(start.toDate()),
-  end: toCalendarDate(end.toDate()),
+const props = withDefaults(defineProps<{
+  modelValue: Days
+  minDate?: Date
+  maxDate?: Date
+  sheetBelowSm?: boolean
+  /** Opened only through `v-model:open`, as from a menu item, with no button of its own. */
+  withoutTrigger?: boolean
+  /** The calendar lines up with this element instead of the button, opening toward the page from the side it sits on. */
+  anchor?: HTMLElement | null
+}>(), {
+  sheetBelowSm: false,
+  withoutTrigger: false,
 })
 
-const presetGroups = computed(() => [
-  [
-    { label: trans('common.date_range_picker.today'), getValue: () => range(dayjs(), dayjs()) },
-    { label: trans('common.date_range_picker.yesterday'), getValue: () => range(dayjs().subtract(1, "day"), dayjs().subtract(1, "day")) },
-  ],
-  [
-    { label: trans('common.date_range_picker.last_7_days'), getValue: () => range(dayjs().subtract(6, "day"), dayjs()) },
-    { label: trans('common.date_range_picker.last_30_days'), getValue: () => range(dayjs().subtract(29, "day"), dayjs()) },
-    { label: trans('common.date_range_picker.last_3_months'), getValue: () => range(dayjs().subtract(3, "month"), dayjs()) },
-    { label: trans('common.date_range_picker.last_6_months'), getValue: () => range(dayjs().subtract(6, "month"), dayjs()) },
-    { label: trans('common.date_range_picker.last_12_months'), getValue: () => range(dayjs().subtract(12, "month").add(1, "day"), dayjs()) },
-  ],
-  [
-    { label: trans('common.date_range_picker.this_month'), getValue: () => range(dayjs().startOf("month"), dayjs().endOf("month")) },
-    { label: trans('common.date_range_picker.last_month'), getValue: () => range(dayjs().subtract(1, "month").startOf("month"), dayjs().subtract(1, "month").endOf("month")) },
-    { label: trans('common.date_range_picker.year_to_date'), getValue: () => range(dayjs().startOf("year"), dayjs()) },
-    { label: trans('common.date_range_picker.last_year'), getValue: () => range(dayjs().subtract(1, "year").startOf("year"), dayjs().subtract(1, "year").endOf("year")) },
-  ],
-])
+const emit = defineEmits<{
+  "update:modelValue": [value: Days]
+}>()
 
-type Preset = { label: string, getValue: () => { start: any, end: any } }
+const isOpen = defineModel<boolean>("open", { default: false })
 
-const applyPreset = (preset: Preset) => {
-  value.value = preset.getValue()
+const [DefinePanel, ReusePanel] = createReusableTemplate()
+const [DefineMonth, ReuseMonth] = createReusableTemplate<{ fill?: boolean }>()
+
+/** The phone sheet's month: every day stretched over the card, like the calendar's period sheet. */
+const FILLED_MONTH = [
+  "w-full p-0",
+  "[&_[data-slot=range-calendar-header]]:justify-start [&_[data-slot=range-calendar-header]]:gap-2",
+  "[&_[data-slot=range-calendar-heading]]:order-first [&_[data-slot=range-calendar-heading]]:me-auto [&_[data-slot=range-calendar-heading]]:text-base",
+  "[&_[data-slot=range-calendar-grid]]:w-full",
+  "[&_[data-slot=range-calendar-head-cell]]:flex-1 [&_[data-slot=range-calendar-head-cell]]:text-xs",
+  "[&_[data-slot=range-calendar-grid-row]]:mt-1",
+  "[&_[data-slot=range-calendar-cell]]:flex [&_[data-slot=range-calendar-cell]]:flex-1 [&_[data-slot=range-calendar-cell]]:justify-center",
+  "[&_[data-slot=range-calendar-trigger]]:size-10 [&_[data-slot=range-calendar-trigger]]:text-base",
+].join(" ")
+
+const calendarLocale = useCalendarLocale()
+const belowSm = useBelowBreakpoint("sm")
+
+const toCalendarDate = (day: Date | dayjs.Dayjs): CalendarDate => {
+  const value = dayjs(day)
+
+  return new CalendarDate(value.year(), value.month() + 1, value.date())
+}
+
+const toDate = (day: DateValue): Date => day.toDate(getLocalTimeZone())
+
+const between = (start: dayjs.Dayjs, end: dayjs.Dayjs): CalendarDays => ({
+  start: toCalendarDate(start),
+  end: toCalendarDate(end),
+})
+
+const toCalendarDays = (days: Days): CalendarDays => between(dayjs(days.start), dayjs(days.end))
+
+const selection = shallowRef<DateRange>(toCalendarDays(props.modelValue))
+
+const asSheet = computed((): boolean => {
+  if (!props.sheetBelowSm) {
+    return false
+  }
+
+  return belowSm.value
+})
+
+const numberOfMonths = computed((): number => {
+  if (belowSm.value) {
+    return 1
+  }
+
+  return 2
+})
+
+const minimum = computed((): CalendarDate | undefined => transform(props.minDate, toCalendarDate, undefined))
+const maximum = computed((): CalendarDate | undefined => transform(props.maxDate, toCalendarDate, undefined))
+
+const latestDay = computed((): dayjs.Dayjs => {
+  const today = date.userNow().startOf("day")
+
+  if (!filled(props.maxDate)) {
+    return today
+  }
+
+  const maxDay = dayjs(props.maxDate).startOf("day")
+
+  if (maxDay.isBefore(today)) {
+    return maxDay
+  }
+
+  return today
+})
+
+const lastDays = (days: number): CalendarDays => between(latestDay.value.subtract(days - 1, "day"), latestDay.value)
+
+const lastMonths = (months: number): CalendarDays => between(latestDay.value.subtract(months, "month"), latestDay.value)
+
+const dayAgo = (days: number): CalendarDays => {
+  const day = date.userNow().subtract(days, "day")
+
+  return between(day, day)
+}
+
+const wholeMonth = (monthsAgo: number): CalendarDays => {
+  const month = date.userNow().subtract(monthsAgo, "month")
+
+  return between(month.startOf("month"), month.endOf("month"))
+}
+
+const wholeYear = (yearsAgo: number): CalendarDays => {
+  const year = date.userNow().subtract(yearsAgo, "year")
+
+  return between(year.startOf("year"), year.endOf("year"))
+}
+
+const PRESET_GROUPS: Preset[][] = [
+  [
+    { key: "today", days: () => dayAgo(0) },
+    { key: "yesterday", days: () => dayAgo(1) },
+  ],
+  [
+    { key: "last_7_days", days: () => lastDays(7) },
+    { key: "last_30_days", days: () => lastDays(30) },
+    { key: "last_3_months", days: () => lastMonths(3) },
+    { key: "last_6_months", days: () => lastMonths(6) },
+    { key: "last_12_months", days: () => between(latestDay.value.subtract(12, "month").add(1, "day"), latestDay.value) },
+  ],
+  [
+    { key: "this_month", days: () => wholeMonth(0) },
+    { key: "last_month", days: () => wholeMonth(1) },
+    { key: "year_to_date", days: () => between(date.userNow().startOf("year"), date.userNow()) },
+    { key: "last_year", days: () => wholeYear(1) },
+  ],
+]
+
+const isBeforeMinimum = (day: CalendarDate): boolean => {
+  if (!filled(minimum.value)) {
+    return false
+  }
+
+  return day.compare(minimum.value) < 0
+}
+
+const isAfterMaximum = (day: CalendarDate): boolean => {
+  if (!filled(maximum.value)) {
+    return false
+  }
+
+  return day.compare(maximum.value) > 0
+}
+
+const reachesBounds = (days: CalendarDays): boolean => {
+  if (isBeforeMinimum(days.end)) {
+    return false
+  }
+
+  return !isAfterMaximum(days.start)
+}
+
+const presetGroups = computed((): Preset[][] =>
+  PRESET_GROUPS
+    .map((group) => group.filter((preset) => reachesBounds(preset.days())))
+    .filter((group) => filled(group)),
+)
+
+const presetLabelKey = (preset: Preset): string => `common.date_range_picker.${preset.key}`
+
+const withinBounds = (day: CalendarDate): CalendarDate => {
+  if (filled(minimum.value) && isBeforeMinimum(day)) {
+    return minimum.value
+  }
+
+  if (filled(maximum.value) && isAfterMaximum(day)) {
+    return maximum.value
+  }
+
+  return day
+}
+
+const applyPreset = (preset: Preset): void => {
+  const days = preset.days()
+
+  selection.value = { start: withinBounds(days.start), end: withinBounds(days.end) }
   isOpen.value = false
 }
 
-watch(
-  () => props.modelValue,
-  (newVal) => {
-    if (!isUpdating.value) {
-      value.value = {
-        start: toCalendarDate(newVal.start),
-        end: toCalendarDate(newVal.end),
-      }
-    }
-  },
-  { deep: true },
-)
+const daysKey = (range: DateRange): string => `${range.start}|${range.end}`
 
-watch(
-  value,
-  (newVal) => {
-    if (newVal.start && newVal.end) {
-      isUpdating.value = true
-      emit("update:modelValue", {
-        start: toDate(newVal.start),
-        end: toDate(newVal.end),
-      })
-      nextTick(() => {
-        isUpdating.value = false
-      })
-    }
-  },
-  { deep: true },
-)
+watch(() => props.modelValue, (days) => {
+  const calendarDays = toCalendarDays(days)
+
+  if (daysKey(calendarDays) === daysKey(selection.value)) {
+    return
+  }
+
+  selection.value = calendarDays
+})
+
+watch(selection, ({ start, end }) => {
+  if (!filled(start) || !filled(end)) {
+    return
+  }
+
+  emit("update:modelValue", { start: toDate(start), end: toDate(end) })
+})
+
+const trigger = useTemplateRef("trigger")
+const side = ref<Side>("start")
+
+const alignedElement = (): HTMLElement | null => {
+  if (filled(props.anchor)) {
+    return props.anchor
+  }
+
+  const triggerElement = unrefElement(trigger)
+
+  if (triggerElement instanceof HTMLElement) {
+    return triggerElement
+  }
+
+  return null
+}
+
+const sideOfPage = (element: HTMLElement): Side => {
+  const box = element.getBoundingClientRect()
+
+  if (box.left + box.width / 2 > window.innerWidth / 2) {
+    return "end"
+  }
+
+  return "start"
+}
+
+watch(isOpen, (open) => {
+  const element = alignedElement()
+
+  if (!open || !filled(element)) {
+    return
+  }
+
+  side.value = sideOfPage(element)
+})
 </script>
 
 <template>
-  <Popover v-model:open="isOpen">
-    <PopoverTrigger as-child>
-      <Button
-        variant="outline"
-        :class="cn(
-          'w-full justify-start text-left font-medium sm:w-auto',
-          !value && 'text-foreground/60',
-          props.triggerClass,
-        )"
-      >
-        <template v-if="value.start">
-          <template v-if="value.end">
-            {{ dayjs(toDate(value.start)).format('LL') }} -
-            {{ dayjs(toDate(value.end)).format('LL') }}
-          </template>
-          <template v-else>
-            {{ dayjs(toDate(value.start)).format('LL') }}
-          </template>
-        </template>
-        <template v-else>
-          {{ $t('common.date_range_picker.placeholder') }}
-        </template>
-        <IconCalendar class="ml-auto size-4 text-foreground/60" />
-      </Button>
-    </PopoverTrigger>
-    <PopoverContent class="w-auto p-0" align="end">
-      <div class="flex flex-col sm:flex-row">
-        <div class="hidden flex-col border-b-2 border-foreground py-2 sm:flex sm:w-[170px] sm:shrink-0 sm:border-b-0 sm:border-r-2">
-          <template v-for="(group, groupIndex) in presetGroups" :key="groupIndex">
-            <div v-if="groupIndex > 0" class="my-1 border-t-2 border-dashed border-foreground/20" />
-            <div class="space-y-0.5 px-2">
-              <Button
-                v-for="preset in group"
-                :key="preset.label"
-                variant="ghost"
-                size="sm"
-                class="h-7 w-full justify-start text-xs font-bold text-foreground hover:bg-violet-100 hover:text-foreground"
-                @click="applyPreset(preset)"
-              >
-                {{ preset.label }}
-              </Button>
-            </div>
-          </template>
-        </div>
+  <DefineMonth v-slot="{ fill }">
+    <RangeCalendar
+      v-model="selection"
+      initial-focus
+      :class="{ [FILLED_MONTH]: fill }"
+      :locale="calendarLocale"
+      :number-of-months="numberOfMonths"
+      :min-value="minimum"
+      :max-value="maximum"
+    />
+  </DefineMonth>
 
-        <div class="shrink-0">
-          <RangeCalendar
-            v-model="value"
-            initial-focus
-            :locale="calendarLocale"
-            :number-of-months="numberOfMonths"
-          />
-        </div>
+  <DefinePanel>
+    <div class="flex flex-col sm:flex-row">
+      <div class="hidden flex-col border-b border-border py-2 sm:flex sm:w-[170px] sm:shrink-0 sm:border-r sm:border-b-0">
+        <template v-for="(group, groupIndex) in presetGroups" :key="groupIndex">
+          <div v-if="groupIndex > 0" class="my-1 border-t border-border" />
+          <div class="space-y-0.5 px-2">
+            <Button
+              v-for="preset in group"
+              :key="preset.key"
+              :data-testid="`date-range-preset-${preset.key}`"
+              variant="ghost"
+              size="sm"
+              class="h-7 w-full justify-start text-xs font-medium text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              @click="applyPreset(preset)"
+            >
+              {{ $t(presetLabelKey(preset)) }}
+            </Button>
+          </div>
+        </template>
       </div>
+
+      <div class="flex shrink-0 justify-center">
+        <ReuseMonth />
+      </div>
+    </div>
+  </DefinePanel>
+
+  <Popover v-model:open="isOpen">
+    <PopoverAnchor v-if="filled(anchor)" :reference="anchor" as-child />
+    <PopoverTrigger v-if="!withoutTrigger" ref="trigger" as-child>
+      <slot name="trigger" />
+    </PopoverTrigger>
+    <PopoverContent v-if="!asSheet" class="w-auto p-0" :align="side" sticky="always" :collision-padding="16">
+      <ReusePanel />
     </PopoverContent>
   </Popover>
+  <BottomSheet
+    v-if="asSheet"
+    v-model:open="isOpen"
+    :title="$t('common.date_range_picker.placeholder')"
+    :show-header="false"
+    handle
+    test-id="date-range-picker-sheet"
+    content-class="bg-muted px-4 pb-[max(1.5rem,env(safe-area-inset-bottom))]"
+  >
+    <p class="mb-4 text-center text-base font-emphasis text-foreground">
+      {{ $t('common.date_range_picker.placeholder') }}
+    </p>
+    <div class="rounded-xl bg-card p-4" data-testid="date-range-picker-month">
+      <ReuseMonth :fill="true" />
+    </div>
+  </BottomSheet>
 </template>

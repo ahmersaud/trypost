@@ -4,11 +4,26 @@ declare(strict_types=1);
 
 namespace App\Exceptions\Social;
 
+use App\Enums\SocialAccount\Platform;
+use App\Enums\X\ProblemType;
 use App\Exceptions\TokenExpiredException;
 use Illuminate\Http\Client\Response;
 
 class XPublishException extends SocialPublishException
 {
+    /**
+     * Problem types X documents as caused by the account itself:
+     * {@see ProblemType::NotAuthorizedForResource} is "No access to
+     * private/protected content". {@see ProblemType::InvalidRequest} (our
+     * request), {@see ProblemType::ResourceNotFound} (an id we sent),
+     * {@see ProblemType::ClientForbidden} (our app's enrollment),
+     * {@see ProblemType::UsageCapped} (our app's cap) and
+     * {@see ProblemType::RateLimitExceeded} (per user or per app) stay reported.
+     *
+     * @var list<ProblemType>
+     */
+    private const array USER_REJECTION_TYPES = [ProblemType::NotAuthorizedForResource];
+
     public static function fromApiResponse(mixed $response): static
     {
         /** @var Response $response */
@@ -16,60 +31,15 @@ class XPublishException extends SocialPublishException
         $rawResponse = $response->body();
         $statusCode = $response->status();
 
-        $type = data_get($body, 'type', '');
         $title = data_get($body, 'title', '');
         $detail = data_get($body, 'detail', $title);
-
-        $typeSuffix = $type !== '' ? basename((string) $type) : '';
+        $problem = ProblemType::of($body);
+        $problemCode = $problem?->value ?? data_get($body, 'type');
 
         if (self::isConfirmedDeadToken($response)) {
             throw new TokenExpiredException(
                 message: $detail ?: 'Access token has expired or been revoked',
-                platformErrorCode: $typeSuffix ?: (string) $statusCode,
-            );
-        }
-
-        if (str_contains((string) $rawResponse, 'invalid URL')) {
-            return new static(
-                userMessage: 'Post contains an invalid URL.',
-                category: ErrorCategory::ContentPolicy,
-                platformErrorCode: $typeSuffix ?: null,
-                rawResponse: $rawResponse,
-            );
-        }
-
-        if (str_contains((string) $rawResponse, 'video longer than 2 minutes')) {
-            return new static(
-                userMessage: 'Video exceeds the 2-minute limit.',
-                category: ErrorCategory::MediaFormat,
-                platformErrorCode: $typeSuffix ?: null,
-                rawResponse: $rawResponse,
-            );
-        }
-
-        $firstErrorMessage = (string) data_get($body, 'errors.0.message', '');
-
-        if (
-            str_contains((string) $rawResponse, 'media IDs are invalid')
-            || str_contains($firstErrorMessage, 'media IDs are invalid')
-        ) {
-            return new static(
-                userMessage: 'X rejected the attached media. Please re-upload and try again.',
-                category: ErrorCategory::MediaFormat,
-                platformErrorCode: $typeSuffix ?: null,
-                rawResponse: $rawResponse,
-            );
-        }
-
-        if (
-            str_contains((string) $rawResponse, 'Request body must be a JSON object')
-            || str_contains($firstErrorMessage, 'Request body must be a JSON object')
-        ) {
-            return new static(
-                userMessage: 'X rejected the media upload request. Please try again.',
-                category: ErrorCategory::ServerError,
-                platformErrorCode: $typeSuffix ?: null,
-                rawResponse: $rawResponse,
+                platformErrorCode: $problemCode ?: (string) $statusCode,
             );
         }
 
@@ -91,22 +61,31 @@ class XPublishException extends SocialPublishException
             );
         }
 
-        [$message, $category] = match ($typeSuffix) {
-            'usage-capped' => ['Usage limit exceeded. Please try again later.', ErrorCategory::RateLimit],
-            'rate-limit-exceeded' => ['Rate limit exceeded. Please try again later.', ErrorCategory::RateLimit],
-            'invalid-request' => ['Invalid request. Check your post content.', ErrorCategory::ContentPolicy],
-            'client-forbidden' => ['App not enrolled or lacks required access.', ErrorCategory::Permission],
-            'not-authorized-for-resource' => ['Not authorized for this resource.', ErrorCategory::Permission],
-            'resource-not-found' => ['Resource not found.', ErrorCategory::ContentPolicy],
-            default => [$detail ?: $title ?: 'An unknown X error occurred.', ErrorCategory::Unknown],
+        if ($statusCode === 429 && ! in_array($problem, [ProblemType::UsageCapped, ProblemType::RateLimitExceeded], true)) {
+            return (new static(
+                userMessage: 'Rate limit exceeded. Please try again later.',
+                category: ErrorCategory::RateLimit,
+                platformErrorCode: (string) $statusCode,
+                rawResponse: $rawResponse,
+            ))->withNetworkReset($response);
+        }
+
+        [$message, $category] = match ($problem) {
+            ProblemType::UsageCapped => ['Usage limit exceeded. Please try again later.', ErrorCategory::RateLimit],
+            ProblemType::RateLimitExceeded => ['Rate limit exceeded. Please try again later.', ErrorCategory::RateLimit],
+            ProblemType::InvalidRequest => ['Invalid request. Check your post content.', ErrorCategory::ContentPolicy],
+            ProblemType::ClientForbidden => ['App not enrolled or lacks required access.', ErrorCategory::Permission],
+            ProblemType::NotAuthorizedForResource => ['Not authorized for this resource.', ErrorCategory::Permission],
+            ProblemType::ResourceNotFound => ['Resource not found.', ErrorCategory::ContentPolicy],
+            default => [self::providerMessage($response, 'detail', 'title') ?? __('posts.errors.unrecognized_error', ['platform' => Platform::X->label()]), ErrorCategory::Unknown],
         };
 
-        return new static(
+        return (new static(
             userMessage: $message,
             category: $category,
-            platformErrorCode: $typeSuffix ?: null,
+            platformErrorCode: $problemCode ?: null,
             rawResponse: $rawResponse,
-        );
+        ))->withNetworkReset($response)->asNetworkRejectionIf(in_array($problem, self::USER_REJECTION_TYPES, true));
     }
 
     public function platform(): string
@@ -122,8 +101,6 @@ class XPublishException extends SocialPublishException
      */
     public static function isConfirmedDeadToken(Response $response): bool
     {
-        $type = (string) data_get($response->json(), 'type', '');
-
-        return $response->status() === 401 || str_contains($type, 'unsupported-authentication');
+        return $response->status() === 401 || ProblemType::of($response->json()) === ProblemType::UnsupportedAuthentication;
     }
 }

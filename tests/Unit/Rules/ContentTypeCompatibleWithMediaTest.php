@@ -5,12 +5,13 @@ declare(strict_types=1);
 use App\Enums\Media\Type as MediaType;
 use App\Enums\PostPlatform\ContentType;
 use App\Rules\ContentTypeCompatibleWithMedia;
+use Illuminate\Support\Number;
 
 function runMediaRule(string $contentType, array $media): array
 {
     $errors = [];
     $rule = (new ContentTypeCompatibleWithMedia)->setData(['media' => $media]);
-    $rule->validate('platforms.0.content_type', $contentType, function (string $message) use (&$errors): void {
+    $rule->validate('content_type', $contentType, function (string $message) use (&$errors): void {
         $errors[] = $message;
     });
 
@@ -27,7 +28,7 @@ test('fails when content type requires media and none provided', function () {
     $errors = runMediaRule(ContentType::InstagramReel->value, []);
 
     expect($errors)->toHaveCount(1);
-    expect($errors[0])->toContain('requires at least one image or video');
+    expect($errors[0])->toBe('Please include an image or video.');
 });
 
 test('fails when content type does not support images and an image is present', function () {
@@ -71,13 +72,19 @@ test('passes when video-only content type receives a video', function () {
     expect(runMediaRule(ContentType::FacebookStory->value, $media))->toBe([]);
 });
 
-test('facebook story rejects images', function () {
+test('facebook story accepts images', function () {
     $media = [['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg']];
 
-    $errors = runMediaRule(ContentType::FacebookStory->value, $media);
+    expect(runMediaRule(ContentType::FacebookStory->value, $media))->toBe([]);
+});
 
-    expect($errors)->toHaveCount(1);
-    expect($errors[0])->toContain('accepts only videos');
+test('facebook story still takes a single image or video', function () {
+    $media = [
+        ['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg'],
+        ['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg'],
+    ];
+
+    expect(runMediaRule(ContentType::FacebookStory->value, $media))->toHaveCount(1);
 });
 
 test('instagram story accepts images', function () {
@@ -156,7 +163,7 @@ test('x still accepts a mov video', function () {
 test('a gif is rejected on content types that do not accept gifs', function () {
     $media = [['type' => MediaType::Image->value, 'mime_type' => 'image/gif']];
 
-    foreach ([ContentType::InstagramFeed, ContentType::LinkedInPost, ContentType::PinterestPin, ContentType::FacebookPost, ContentType::GoogleBusinessPost] as $type) {
+    foreach ([ContentType::InstagramFeed, ContentType::PinterestPin, ContentType::FacebookPost, ContentType::GoogleBusinessPost] as $type) {
         $errors = runMediaRule($type->value, $media);
 
         expect($errors)->toHaveCount(1, $type->value);
@@ -183,14 +190,39 @@ test('an image over the content type cap is rejected by size', function () {
 });
 
 test('a kind violation is reported alone and is not overwritten by a size violation on the same item', function () {
-    // A 6 MB GIF on LinkedIn breaks two rules; the root cause ("does not accept GIF") must be the one message.
+    // A 6 MB GIF on a Facebook post breaks two rules; the root cause ("does not accept GIF") must be the one message.
     $media = [['type' => MediaType::Image->value, 'mime_type' => 'image/gif', 'size' => 6 * 1024 * 1024]];
 
-    $errors = runMediaRule(ContentType::LinkedInPost->value, $media);
+    $errors = runMediaRule(ContentType::FacebookPost->value, $media);
 
     expect($errors)->toHaveCount(1);
     expect($errors[0])->toContain('GIF');
 });
+
+dataset('linkedin content types', [
+    'profile' => [ContentType::LinkedInPost],
+    'page' => [ContentType::LinkedInPagePost],
+]);
+
+test('linkedin accepts an animated gif within its image cap', function (ContentType $type) {
+    $media = [['type' => MediaType::Image->value, 'mime_type' => 'image/gif', 'size' => 2 * 1024 * 1024]];
+
+    expect(runMediaRule($type->value, $media))->toBe([]);
+})->with('linkedin content types');
+
+test('a linkedin gif over the 5 MB image cap is refused for its size, not for being a gif', function (ContentType $type) {
+    $media = [['type' => MediaType::Image->value, 'mime_type' => 'image/gif', 'size' => 6 * 1024 * 1024]];
+
+    expect(runMediaRule($type->value, $media))
+        ->toBe([__('posts.form.warnings.image_too_large', ['max' => Number::fileSize(5 * 1024 * 1024), 'current' => Number::fileSize(6 * 1024 * 1024, 1)])]);
+})->with('linkedin content types');
+
+test('linkedin takes a gif next to other images, but never next to a video', function (ContentType $type) {
+    $gif = ['type' => MediaType::Image->value, 'mime_type' => 'image/gif'];
+
+    expect(runMediaRule($type->value, [$gif, ['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg']]))->toBe([])
+        ->and(runMediaRule($type->value, [$gif, ['type' => MediaType::Video->value, 'mime_type' => 'video/mp4']]))->toBe([__('posts.form.warnings.no_mixed_media')]);
+})->with('linkedin content types');
 
 test('an item that cannot be classified is not measured against any cap', function () {
     // An API `url`-only entry before download: no type, mime or filename, but a stray size.
@@ -356,7 +388,7 @@ test('falls back to stored media when the request omits the media key', function
     $errors = [];
     (new ContentTypeCompatibleWithMedia([['type' => 'document', 'mime_type' => 'application/pdf']]))
         ->setData([]) // no 'media' key in the request -> use the fallback
-        ->validate('platforms.0.content_type', ContentType::LinkedInPost->value, function (string $message) use (&$errors): void {
+        ->validate('content_type', ContentType::LinkedInPost->value, function (string $message) use (&$errors): void {
             $errors[] = $message;
         });
 
@@ -366,7 +398,7 @@ test('falls back to stored media when the request omits the media key', function
     $xErrors = [];
     (new ContentTypeCompatibleWithMedia([['type' => 'document', 'mime_type' => 'application/pdf']]))
         ->setData([])
-        ->validate('platforms.0.content_type', ContentType::XPost->value, function (string $message) use (&$xErrors): void {
+        ->validate('content_type', ContentType::XPost->value, function (string $message) use (&$xErrors): void {
             $xErrors[] = $message;
         });
 
@@ -383,7 +415,7 @@ test('request media takes precedence over the stored fallback', function () {
             ['type' => 'document', 'mime_type' => 'application/pdf'],
             ['type' => 'image', 'mime_type' => 'image/jpeg'],
         ]])
-        ->validate('platforms.0.content_type', ContentType::LinkedInPost->value, function (string $message) use (&$errors): void {
+        ->validate('content_type', ContentType::LinkedInPost->value, function (string $message) use (&$errors): void {
             $errors[] = $message;
         });
 
@@ -393,4 +425,41 @@ test('request media takes precedence over the stored fallback', function () {
 
 test('does nothing for invalid content type values', function () {
     expect(runMediaRule('not_a_real_content_type', []))->toBe([]);
+});
+
+test('pinterest content types accept only the media their pin type is made of', function (ContentType $type, array $media, bool $passes) {
+    expect(runMediaRule($type->value, $media) === [])->toBe($passes);
+})->with([
+    'photo pin with one image' => [ContentType::PinterestPin, [['type' => 'image', 'mime_type' => 'image/jpeg']], true],
+    'photo pin without media' => [ContentType::PinterestPin, [], false],
+    'video pin with a video' => [ContentType::PinterestVideoPin, [['type' => 'video', 'mime_type' => 'video/mp4']], true],
+    'video pin with an image' => [ContentType::PinterestVideoPin, [['type' => 'image', 'mime_type' => 'image/jpeg']], false],
+    'carousel with two images' => [ContentType::PinterestCarousel, array_fill(0, 2, ['type' => 'image', 'mime_type' => 'image/png']), true],
+    'carousel with five images' => [ContentType::PinterestCarousel, array_fill(0, 5, ['type' => 'image', 'mime_type' => 'image/png']), true],
+    'carousel with a video' => [ContentType::PinterestCarousel, [['type' => 'image', 'mime_type' => 'image/png'], ['type' => 'video', 'mime_type' => 'video/mp4']], false],
+]);
+
+test('tiktok never mixes photos and a video', function (ContentType $contentType) {
+    $media = [
+        ['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg'],
+        ['type' => MediaType::Video->value, 'mime_type' => 'video/mp4'],
+    ];
+
+    expect(runMediaRule($contentType->value, $media))->toBe([__('posts.form.warnings.no_mixed_media')]);
+})->with([ContentType::TikTokVideo, ContentType::TikTokPhoto]);
+
+test('a content type rejects more files than it takes', function () {
+    $video = ['type' => MediaType::Video->value, 'mime_type' => 'video/mp4'];
+
+    expect(runMediaRule(ContentType::TikTokVideo->value, [$video, $video]))
+        ->toBe([__('posts.form.warnings.max_files_exceeded', ['max' => 1, 'current' => 2])])
+        ->and(runMediaRule(ContentType::TikTokVideo->value, [$video]))->toBe([]);
+});
+
+test('a tiktok photo post takes up to 35 photos', function () {
+    $photo = ['type' => MediaType::Image->value, 'mime_type' => 'image/jpeg'];
+
+    expect(runMediaRule(ContentType::TikTokPhoto->value, array_fill(0, 35, $photo)))->toBe([])
+        ->and(runMediaRule(ContentType::TikTokPhoto->value, array_fill(0, 36, $photo)))
+        ->toBe([__('posts.form.warnings.max_files_exceeded', ['max' => 35, 'current' => 36])]);
 });

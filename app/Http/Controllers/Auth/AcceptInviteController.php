@@ -22,39 +22,32 @@ class AcceptInviteController extends Controller
      */
     public function show(Invite $invite): Response
     {
-        $invite->load('account');
-
         $workspaces = ResolveInviteWorkspaces::execute($invite);
         $expired = $workspaces->isEmpty();
 
         if ($expired) {
             // Non-mutating for crawler/email prefetch: cleanup happens on
             // workspace delete and on accept/decline of a dead invite.
-            return Inertia::render('auth/AcceptInvite', [
+            return Inertia::render('app/auth/AcceptInvite', [
                 'expired' => true,
                 'invite' => null,
             ]);
         }
 
         $workspace = $workspaces->first();
-        $role = $invite->role;
 
-        return Inertia::render('auth/AcceptInvite', [
+        return Inertia::render('app/auth/AcceptInvite', [
             'expired' => false,
             'invite' => [
                 'id' => $invite->id,
                 'email' => $invite->email,
-                'account' => [
-                    'id' => $invite->account->id,
-                    'name' => $invite->account->name,
-                ],
                 'workspace' => [
                     'id' => $workspace->id,
                     'name' => $workspace->name,
                 ],
-                'role' => [
-                    'value' => $role->value,
-                    'label' => $role->label(),
+                'access' => [
+                    'is_admin' => $invite->is_admin,
+                    'requires_approval' => $invite->requires_approval,
                 ],
             ],
         ]);

@@ -7,15 +7,17 @@ namespace App\Jobs;
 use App\Actions\Post\FinalizePostPublication;
 use App\Enums\GoogleBusiness\LocalPostState;
 use App\Enums\Media\Type as MediaType;
-use App\Enums\PostPlatform\Status as PostPlatformStatus;
+use App\Enums\Post\PublishStatus;
+use App\Enums\SocialAccount\GatedFeature;
 use App\Enums\SocialAccount\Platform as SocialPlatform;
 use App\Enums\SocialAccount\Status;
-use App\Events\PostPlatformStatusUpdated;
+use App\Events\PostStatusUpdated;
 use App\Exceptions\PlatformUnavailableException;
 use App\Exceptions\Social\ErrorCategory;
 use App\Exceptions\Social\SocialPublishException;
 use App\Exceptions\TokenExpiredException;
-use App\Models\PostPlatform;
+use App\Models\Post;
+use App\Rules\ContentTypeCompatibleWithMedia;
 use App\Services\Social\BlueskyPublisher;
 use App\Services\Social\ConnectionVerifier;
 use App\Services\Social\Discord\DiscordPublisher;
@@ -31,20 +33,35 @@ use App\Services\Social\ThreadsPublisher;
 use App\Services\Social\TikTokPublisher;
 use App\Services\Social\XPublisher;
 use App\Services\Social\YouTubePublisher;
+use App\Support\ChannelPermissions;
+use App\Support\Social\FacebookCover;
 use App\Support\Social\GoogleBusinessDerivativeCleaner;
+use App\Support\Social\LimitRetryPolicy;
+use App\Support\Social\PublishCheckpoint;
+use App\Support\Social\ThreadProgress;
 use App\Support\Social\TikTokPhotoDerivativeCleaner;
+use App\Support\Social\YouTubeCover;
+use App\Support\ThreadReplies;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Queue\Queueable;
+use Illuminate\Queue\Attributes\CountCrashesAsExceptions;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
+#[CountCrashesAsExceptions]
 class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 {
     use Queueable;
 
-    public int $tries = 20;
+    /**
+     * Each retry is a release() counted per cause in the post's error_context,
+     * which is what stops it, so the queue's own count stays unlimited.
+     */
+    public int $tries = 0;
 
     public int $maxExceptions = 1;
 
@@ -58,16 +75,21 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 
     private const int DEFAULT_RETRY_DELAY_SECONDS = 600;
 
+    private const string RETRY_COUNT_KEY = 'retry_count';
+
+    private const string PROCESSING_RETRY_COUNT_KEY = 'processing_retry_count';
+
+    private const string LADDER_RETRY_COUNT_KEY = 'ladder_retry_count';
+
     public function __construct(
-        public PostPlatform $postPlatform,
-        public int $uniqueAttempt = 0,
+        public Post $post,
     ) {
-        $this->onQueue($postPlatform->platform->queue());
+        $this->onQueue($post->platform->queue());
     }
 
     public function uniqueId(): string
     {
-        return "{$this->postPlatform->id}:{$this->uniqueAttempt}";
+        return (string) $this->post->id;
     }
 
     /**
@@ -76,7 +98,7 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
     public function middleware(): array
     {
         return [
-            (new WithoutOverlapping("social-publish:{$this->postPlatform->id}"))
+            (new WithoutOverlapping("social-publish:{$this->post->id}"))
                 ->releaseAfter(60)
                 ->expireAfter($this->timeout + 60),
         ];
@@ -84,25 +106,26 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 
     public function handle(): void
     {
-        $this->postPlatform->refresh();
+        $this->post->refresh();
 
-        if ($this->postPlatform->status->isClosed()) {
+        if ($this->post->publish_status->isClosed() || $this->post->isPublicationWaitingForLimitRetry()) {
             return;
         }
 
-        if (! $this->postPlatform->socialAccount->is_active) {
-            $this->failAndFinalize(__('posts.errors.account_inactive'));
+        if ($this->post->isHeldByBlock()) {
+            $this->post->waitForUnblock();
+            $this->broadcastStatus();
 
             return;
         }
 
-        if ($this->postPlatform->socialAccount->status === Status::Disconnected) {
+        if ($this->post->socialAccount->status === Status::Disconnected) {
             $this->failAndFinalize(__('posts.errors.account_disconnected'));
 
             return;
         }
 
-        if ($this->postPlatform->socialAccount->status === Status::TokenExpired) {
+        if ($this->post->socialAccount->status === Status::TokenExpired) {
             $this->failAndFinalize(__('posts.errors.account_token_expired'), [
                 'category' => ErrorCategory::TokenExpired->value,
                 'failed_at' => now()->toIso8601String(),
@@ -115,7 +138,11 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
             return;
         }
 
-        $this->postPlatform->markAsPublishing();
+        if ($this->failForInvalidMedia()) {
+            return;
+        }
+
+        $this->post->markPublicationPublishing();
         $this->broadcastStatus();
 
         $maxAttempts = 2; // Original attempt + 1 retry after token refresh
@@ -123,7 +150,7 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
             try {
                 $publisher = $this->getPublisher();
-                $result = $publisher->publish($this->postPlatform);
+                $result = $publisher->publish($this->post);
 
                 $this->recordPublishResult($result);
                 break;
@@ -152,12 +179,11 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
                 $this->failWithExpiredToken($e);
                 break;
             } catch (SocialPublishException $e) {
-                $this->reportCaughtPublishFailure($e);
-                $this->markPlatformAsFailed($e->userMessage, $this->failureContext([
-                    'category' => $e->category->value,
-                    'platform_error_code' => $e->platformErrorCode,
-                    'raw_response' => $e->context()['raw_response'],
-                ]));
+                if ($e->isLimit() && $this->waitForLimitRetry($e)) {
+                    break;
+                }
+
+                $this->failWithPublishException($e);
                 break;
             } catch (Throwable $e) {
                 $this->reportCaughtPublishFailure($e);
@@ -187,9 +213,14 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
         // tryFrom, not fromApi: every other publisher omits `state`. fromApi(null)
         // is Processing, which would hold LinkedIn/X/… in pending review forever.
         $state = LocalPostState::tryFrom((string) data_get($result, 'state'));
+        $threadReplyIds = data_get($result, 'thread_reply_ids');
+
+        if (is_array($threadReplyIds) && $threadReplyIds !== []) {
+            $this->post->thread_reply_ids = array_values($threadReplyIds);
+        }
 
         match ($state) {
-            LocalPostState::Rejected => $this->postPlatform->markAsRejected(
+            LocalPostState::Rejected => $this->post->markPublicationRejected(
                 $platformPostId,
                 $platformUrl,
                 __('posts.errors.rejected_in_review'),
@@ -197,31 +228,58 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
             ),
             LocalPostState::Processing,
             LocalPostState::Scheduled,
-            LocalPostState::Unspecified => $this->postPlatform->markAsPendingReview($platformPostId, $platformUrl),
+            LocalPostState::Unspecified => $this->post->markPublicationPendingReview($platformPostId, $platformUrl),
             LocalPostState::Live,
             LocalPostState::Recurring,
-            null => $this->postPlatform->markAsPublished($platformPostId, $platformUrl),
+            null => $this->post->markPublicationPublished($platformPostId, $platformUrl),
         };
+
+        if (data_get($result, InstagramPublisher::COMMENT_SKIPPED) === true) {
+            $this->post->writePublication(['error_context' => [...($this->post->error_context ?? []), InstagramPublisher::COMMENT_SKIPPED => true]]);
+        }
+
+        if (FacebookCover::hasWarning($result)) {
+            FacebookCover::recordWarning($this->post, data_get($result, FacebookCover::FAILURE, []));
+        }
+
+        if ($this->post->awaitsTikTokVideoId()) {
+            ResolveTikTokVideoId::dispatch($this->post)
+                ->delay(now()->addSeconds(ResolveTikTokVideoId::FIRST_CHECK_AFTER_SECONDS))
+                ->afterCommit();
+        }
+
+        if (YouTubeCover::isAwaitedBy($this->post)) {
+            SetYouTubeCover::dispatch($this->post)
+                ->delay(now()->addSeconds(SetYouTubeCover::CHECK_EVERY_SECONDS))
+                ->afterCommit();
+        }
+
+        if (FacebookCover::isAwaitedBy($this->post)) {
+            SetFacebookReelCover::dispatch($this->post)
+                ->delay(now()->addSeconds(SetFacebookReelCover::CHECK_EVERY_SECONDS))
+                ->afterCommit();
+        }
     }
 
     private function refreshAccountToken(): void
     {
-        app(ConnectionVerifier::class)->verify($this->postPlatform->socialAccount);
+        app(ConnectionVerifier::class)->verify($this->post->socialAccount);
     }
 
     private function failForMissingScopes(): bool
     {
-        $missingScopes = array_values(array_diff(
-            $this->postPlatform->platform->requiredPublishScopes(),
-            $this->postPlatform->socialAccount->scopes ?? [],
-        ));
+        $missingScopes = ChannelPermissions::missingFrom(
+            $this->post->socialAccount->scopes ?? [],
+            $this->post->platform,
+            GatedFeature::Publish,
+        );
 
-        if ($missingScopes === []) {
+        if (blank($missingScopes)) {
             return false;
         }
 
         $this->failAndFinalize(
-            'Missing permissions: '.implode(', ', $missingScopes).'. Please reconnect your account.',
+            ChannelPermissions::reconnectMessage($this->post->platform, GatedFeature::Publish),
             [
                 'category' => ErrorCategory::Permission->value,
                 'missing_scopes' => $missingScopes,
@@ -232,25 +290,82 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
         return true;
     }
 
+    /**
+     * Media can become invalid after scheduling (bounds changed in a release,
+     * an edit through another path): recheck it against the same rule every
+     * save runs, and fail without calling the network. A resume of a publish
+     * already accepted by the provider (Instagram container, TikTok publish id)
+     * is not rechecked: its media is already on the network. Neither is a
+     * target scheduled before TryPost 2.0 (`scheduled_before_media_checks`),
+     * which publishes its media as the pre-2.0 publishers did.
+     */
+    private function failForInvalidMedia(): bool
+    {
+        $context = $this->post->error_context;
+
+        if ($this->post->scheduled_before_media_checks) {
+            return false;
+        }
+
+        if (PublishCheckpoint::instagramWorkflow($context) !== null || PublishCheckpoint::tiktokPublishId($context) !== null) {
+            return false;
+        }
+
+        $errors = ContentTypeCompatibleWithMedia::errorsFor(
+            [[
+                'key' => 'media',
+                'content_type' => $this->post->content_type?->value,
+            ]],
+            (array) ($this->post->media ?? []),
+            $this->post->workspace,
+        ) ?: ThreadReplies::mediaErrors($this->post->platform, $this->post->meta, $this->post->workspace);
+
+        if ($errors === []) {
+            return false;
+        }
+
+        $this->failAndFinalize((string) array_first($errors), $this->failureContext([
+            'reason' => 'media_invalid',
+            'category' => ErrorCategory::MediaFormat->value,
+        ]));
+
+        return true;
+    }
+
+    private function failWithPublishException(SocialPublishException $e): void
+    {
+        $this->reportCaughtPublishFailure($e);
+        $this->markPlatformAsFailed($e->userMessage, $this->failureContext([
+            'category' => $e->category->value,
+            'platform_error_code' => $e->platformErrorCode,
+            'raw_response' => $e->context()['raw_response'],
+        ]));
+    }
+
     private function rescheduleForRetry(PlatformUnavailableException $e): void
     {
-        $retryCount = (int) data_get($this->postPlatform->error_context, 'retry_count', 0) + 1;
-        $maxRetries = (int) ($e->maxRetries
-            ?? data_get($this->postPlatform->error_context, 'max_retries')
-            ?? self::MAX_PLATFORM_UNAVAILABLE_RETRIES);
-        $retryDelaySeconds = (int) ($e->retryDelaySeconds
-            ?? data_get($this->postPlatform->error_context, 'retry_delay_seconds')
-            ?? self::DEFAULT_RETRY_DELAY_SECONDS);
+        $previousContext = self::withSeparateRetryCounters($this->post->error_context ?? []);
+        $counterKey = $this->retryCounterKey($e);
+        $hasOwnPolicy = $counterKey === self::PROCESSING_RETRY_COUNT_KEY;
+        $retryCount = (int) data_get($previousContext, $counterKey, 0) + 1;
+        $retryLadder = $this->retryLadder($e);
+        $maxRetries = count($retryLadder);
+        $retryDelaySeconds = (int) Arr::get($retryLadder, $retryCount - 1, Arr::last($retryLadder));
         $context = [
-            ...($this->postPlatform->error_context ?? []),
+            ...Arr::except($previousContext, ['max_retries', 'retry_delay_seconds']),
             ...$e->context,
             'category' => ErrorCategory::PlatformUnavailable->value,
             'http_status' => $e->httpStatus,
-            'retry_count' => $retryCount,
-            'max_retries' => $maxRetries,
-            'retry_delay_seconds' => $retryDelaySeconds,
+            $counterKey => $retryCount,
+            ...($hasOwnPolicy ? ['max_retries' => $maxRetries, 'retry_delay_seconds' => $retryDelaySeconds] : []),
             'detail' => $e->getMessage(),
         ];
+
+        if ($retryCount > $maxRetries && filled($e->failure)) {
+            $this->failWithPublishException($e->failure);
+
+            return;
+        }
 
         if ($retryCount > $maxRetries) {
             $this->reportCaughtPublishFailure($e, [
@@ -269,14 +384,14 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
         $nextAttemptAt = now()->addSeconds($retryDelaySeconds);
 
         Log::warning('Publish rescheduled: platform unavailable', [
-            'post_platform_id' => $this->postPlatform->id,
-            'platform' => $this->postPlatform->platform->value,
+            'post_id' => $this->post->id,
+            'platform' => $this->post->platform->value,
             'next_attempt_at' => $nextAttemptAt->toIso8601String(),
             ...$context,
         ]);
 
-        $this->postPlatform->update([
-            'status' => PostPlatformStatus::Retrying,
+        $this->post->writePublication([
+            'publish_status' => PublishStatus::Retrying,
             'error_message' => __('posts.errors.platform_unavailable'),
             'error_context' => [
                 ...$context,
@@ -285,13 +400,120 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
             ],
         ]);
 
-        self::dispatch($this->postPlatform, $retryCount)->delay($nextAttemptAt);
+        $this->release($retryDelaySeconds);
+    }
+
+    private function retryCounterKey(PlatformUnavailableException $e): string
+    {
+        if (filled($e->retryLadderSeconds)) {
+            return self::LADDER_RETRY_COUNT_KEY;
+        }
+
+        if (filled($e->maxRetries) || filled($e->retryDelaySeconds)) {
+            return self::PROCESSING_RETRY_COUNT_KEY;
+        }
+
+        return self::RETRY_COUNT_KEY;
     }
 
     /**
-     * Caught publish failures never reach Nightwatch unless we report() them.
-     * report() feeds Exceptions; the structured log carries post/platform ids
-     * Nightwatch's exception record does not. In-flight retries stay warnings.
+     * The delay before each retry of this cause; its length is the limit.
+     *
+     * @return list<int>
+     */
+    private function retryLadder(PlatformUnavailableException $e): array
+    {
+        if (filled($e->retryLadderSeconds)) {
+            return $e->retryLadderSeconds;
+        }
+
+        $delaySeconds = $e->retryDelaySeconds ?? self::DEFAULT_RETRY_DELAY_SECONDS;
+
+        return Collection::times($e->maxRetries ?? self::MAX_PLATFORM_UNAVAILABLE_RETRIES, fn (): int => $delaySeconds)->all();
+    }
+
+    /**
+     * Before TryPost 2.0 a status poll counted on `retry_count` and stored
+     * `max_retries`, with no `processing_retry_count`. That count belongs to
+     * the poll budget, so the outage count of such a row starts over.
+     *
+     * @param  array<string, mixed>  $context
+     * @return array<string, mixed>
+     */
+    private static function withSeparateRetryCounters(array $context): array
+    {
+        if (! Arr::has($context, 'max_retries')) {
+            return $context;
+        }
+
+        if (Arr::has($context, self::PROCESSING_RETRY_COUNT_KEY)) {
+            return $context;
+        }
+
+        return [
+            ...$context,
+            self::PROCESSING_RETRY_COUNT_KEY => (int) data_get($context, self::RETRY_COUNT_KEY, 0),
+            self::RETRY_COUNT_KEY => 0,
+        ];
+    }
+
+    /**
+     * A limit refusal (rate limit, posting quota, daily cap) is not a failure
+     * yet: the target waits in Retrying until `retry_at`, when
+     * ProcessScheduledPosts dispatches it again. A refused TikTok publish_id
+     * is dead and X media ids expire before a long wait ends, so both are
+     * dropped; thread checkpoints stay so the retry resumes.
+     * Returns false once the retries are spent.
+     */
+    private function waitForLimitRetry(SocialPublishException $e): bool
+    {
+        $previousContext = $this->post->error_context ?? [];
+        $retries = LimitRetryPolicy::retriesSoFar($previousContext);
+        $retryAt = LimitRetryPolicy::nextAttemptAt($retries, $e->retryAt);
+
+        if ($retryAt === null) {
+            return false;
+        }
+
+        match ($this->post->platform) {
+            SocialPlatform::TikTok => app(TikTokPhotoDerivativeCleaner::class)->cleanup($previousContext, $this->post->id),
+            SocialPlatform::GoogleBusiness => app(GoogleBusinessDerivativeCleaner::class)->cleanup($this->post),
+            default => null,
+        };
+
+        $context = [
+            ...Arr::except($previousContext, [
+                PublishCheckpoint::TIKTOK_PUBLISH_ID,
+                PublishCheckpoint::TIKTOK_STATUS,
+                PublishCheckpoint::TIKTOK_INIT_AT,
+                PublishCheckpoint::TIKTOK_DERIVATIVE_PATHS,
+                PublishCheckpoint::X_MEDIA,
+            ]),
+            'category' => ErrorCategory::RateLimit->value,
+            'platform_error_code' => $e->platformErrorCode,
+            'raw_response' => data_get($e->context(), 'raw_response'),
+            LimitRetryPolicy::ATTEMPTS_KEY => $retries + 1,
+            'last_attempt_at' => now()->toIso8601String(),
+        ];
+
+        Log::warning('Publish waiting for a network limit', [
+            'post_id' => $this->post->id,
+            'platform' => $this->post->platform->value,
+            'platform_error_code' => $e->platformErrorCode,
+            'limit_retries' => $retries + 1,
+            'retry_at' => $retryAt->toIso8601String(),
+        ]);
+
+        $this->post->markPublicationWaitingForLimitRetry($retryAt, $e->userMessage, $context);
+
+        return true;
+    }
+
+    /**
+     * Every caught publish failure is logged with the post/platform ids that
+     * Nightwatch's exception record lacks. Only an expired token and a
+     * documented network rejection the user must act on are not reported;
+     * everything else can be ours, so it reaches Nightwatch.
      *
      * @param  array<string, mixed>  $context
      */
@@ -299,14 +521,18 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
     {
         Log::error('Social publish failed', [
             ...(method_exists($e, 'context') ? $e->context() : []),
-            'post_platform_id' => $this->postPlatform->id,
-            'platform' => $this->postPlatform->platform->value,
-            'content_type' => $this->postPlatform->content_type?->value,
+            'post_id' => $this->post->id,
+            'platform' => $this->post->platform->value,
+            'content_type' => $this->post->content_type?->value,
             'exception' => $e::class,
             'message' => $e->getMessage(),
             ...$context,
-            'media' => $this->mediaSnapshot($this->postPlatform),
+            'media' => $this->mediaSnapshot(),
         ]);
+
+        if ($e instanceof TokenExpiredException || ($e instanceof SocialPublishException && $e->isNetworkRejection())) {
+            return;
+        }
 
         report($e);
     }
@@ -318,9 +544,9 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
      *
      * @return list<array{url: ?string, mime_type: ?string, size: ?int, type: ?string}>
      */
-    private function mediaSnapshot(PostPlatform $postPlatform): array
+    private function mediaSnapshot(): array
     {
-        $media = $postPlatform->post?->media;
+        $media = $this->post->media;
 
         if (! is_array($media)) {
             return [];
@@ -352,7 +578,7 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
             'platform_error_code' => $e->platformErrorCode,
             'failed_at' => now()->toIso8601String(),
         ]);
-        $this->postPlatform->socialAccount->markAsTokenExpired($e->getMessage());
+        $this->post->socialAccount->markAsTokenExpired($e->getMessage());
     }
 
     /**
@@ -360,20 +586,27 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
      */
     private function markPlatformAsFailed(string $message, ?array $context = null): void
     {
-        $previousContext = $this->postPlatform->error_context ?? [];
+        $previousContext = $this->post->error_context ?? [];
 
-        match ($this->postPlatform->platform) {
+        match ($this->post->platform) {
             SocialPlatform::TikTok => app(TikTokPhotoDerivativeCleaner::class)->cleanupUnlessPublishInFlight(
                 $previousContext,
-                $this->postPlatform->id,
+                $this->post->id,
             ),
-            SocialPlatform::GoogleBusiness => app(GoogleBusinessDerivativeCleaner::class)->cleanup($this->postPlatform->id),
+            SocialPlatform::GoogleBusiness => app(GoogleBusinessDerivativeCleaner::class)->cleanup($this->post),
             default => null,
         };
 
         $failureContext = [...$previousContext, ...($context ?? [])];
 
-        $this->postPlatform->markAsFailed($message, $failureContext === [] ? null : $failureContext);
+        if (PublishCheckpoint::instagramCommentIsUnconfirmed($failureContext)) {
+            $message = __('posts.errors.instagram.comment_unconfirmed');
+        }
+
+        $this->post->markPublicationFailed(
+            ThreadProgress::failureMessage($this->post, $message, $failureContext),
+            $failureContext === [] ? null : $failureContext,
+        );
     }
 
     /**
@@ -385,8 +618,8 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
         return [
             ...$extra,
             'failed_at' => now()->toIso8601String(),
-            'content_length' => mb_strlen($this->postPlatform->post->content ?? ''),
-            'media_count' => count($this->postPlatform->post->media ?? []),
+            'content_length' => mb_strlen($this->post->content ?? ''),
+            'media_count' => count($this->post->media ?? []),
         ];
     }
 
@@ -402,7 +635,7 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 
     private function broadcastStatus(): void
     {
-        PostPlatformStatusUpdated::dispatch($this->postPlatform->fresh());
+        PostStatusUpdated::dispatch($this->post->fresh());
     }
 
     /**
@@ -418,7 +651,7 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 
     private function getPublisher(): LinkedInPublisher|LinkedInPagePublisher|XPublisher|TikTokPublisher|YouTubePublisher|FacebookPublisher|InstagramPublisher|ThreadsPublisher|PinterestPublisher|BlueskyPublisher|MastodonPublisher|TelegramPublisher|DiscordPublisher|GoogleBusinessPublisher
     {
-        return match ($this->postPlatform->platform) {
+        return match ($this->post->platform) {
             SocialPlatform::LinkedIn => app(LinkedInPublisher::class),
             SocialPlatform::LinkedInPage => app(LinkedInPagePublisher::class),
             SocialPlatform::X => app(XPublisher::class),
@@ -438,20 +671,20 @@ class PublishToSocialPlatform implements ShouldBeUnique, ShouldQueue
 
     private function updatePostStatus(): void
     {
-        app(FinalizePostPublication::class)->handle($this->postPlatform->post);
+        app(FinalizePostPublication::class)->handle($this->post);
     }
 
     public function failed(?Throwable $exception): void
     {
         Log::error('PublishToSocialPlatform job failed permanently', [
-            'post_platform_id' => $this->postPlatform->id,
-            'platform' => $this->postPlatform->platform->value,
+            'post_id' => $this->post->id,
+            'platform' => $this->post->platform->value,
             'error' => $exception?->getMessage(),
         ]);
 
-        $this->postPlatform->refresh();
+        $this->post->refresh();
 
-        if ($this->postPlatform->status->isClosed()) {
+        if ($this->post->publish_status->isClosed() || $this->post->isPublicationWaitingForLimitRetry()) {
             return;
         }
 

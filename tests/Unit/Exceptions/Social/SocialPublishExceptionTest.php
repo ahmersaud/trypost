@@ -103,7 +103,7 @@ test('fromApiResponse creates exception from response', function () {
 });
 
 test('error category enum has all expected cases', function () {
-    expect(ErrorCategory::cases())->toHaveCount(10)
+    expect(ErrorCategory::cases())->toHaveCount(11)
         ->and(ErrorCategory::MediaFormat->value)->toBe('media_format')
         ->and(ErrorCategory::RateLimit->value)->toBe('rate_limit')
         ->and(ErrorCategory::Permission->value)->toBe('permission')
@@ -113,7 +113,8 @@ test('error category enum has all expected cases', function () {
         ->and(ErrorCategory::PlatformUnavailable->value)->toBe('platform_unavailable')
         ->and(ErrorCategory::Timeout->value)->toBe('timeout')
         ->and(ErrorCategory::TokenExpired->value)->toBe('token_expired')
-        ->and(ErrorCategory::JobFailed->value)->toBe('job_failed');
+        ->and(ErrorCategory::JobFailed->value)->toBe('job_failed')
+        ->and(ErrorCategory::Refused->value)->toBe('refused');
 });
 
 test('error category marks only in-flight interruptions as resumable', function (ErrorCategory $category, bool $resumable) {
@@ -139,3 +140,22 @@ test('error category tryFromContext reads a stored category', function (?array $
     'missing' => [[], null],
     'null context' => [null, null],
 ]);
+
+test('a code the mapper lists as caused by the user is marked only when its category needs the user', function (ErrorCategory $category, bool $marked) {
+    $exception = (new TestPlatformException(userMessage: 'Rejected.', category: $category))->asNetworkRejectionIf(true);
+
+    expect($exception->isNetworkRejection())->toBe($marked);
+})->with([
+    'media format' => [ErrorCategory::MediaFormat, true],
+    'rate limit' => [ErrorCategory::RateLimit, true],
+    'permission' => [ErrorCategory::Permission, true],
+    'content policy' => [ErrorCategory::ContentPolicy, true],
+    'unknown' => [ErrorCategory::Unknown, false],
+    'server error' => [ErrorCategory::ServerError, false],
+]);
+
+test('a code the mapper does not list as caused by the user is never marked', function () {
+    $exception = (new TestPlatformException(userMessage: 'Rejected.', category: ErrorCategory::Permission))->asNetworkRejectionIf(false);
+
+    expect($exception->isNetworkRejection())->toBeFalse();
+});

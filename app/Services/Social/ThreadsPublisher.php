@@ -4,19 +4,29 @@ declare(strict_types=1);
 
 namespace App\Services\Social;
 
+use App\Dto\MediaItem;
+use App\Enums\PostPlatform\ContentType;
 use App\Enums\SocialAccount\Platform;
 use App\Exceptions\Social\ErrorCategory;
 use App\Exceptions\Social\ThreadsMediaContainerNotFoundException;
 use App\Exceptions\Social\ThreadsPublishException;
-use App\Models\PostPlatform;
+use App\Models\Post;
+use App\Models\SocialAccount;
 use App\Services\Social\Concerns\HasSocialHttpClient;
+use App\Services\Social\Concerns\PublishesThreads;
+use App\Support\PostPlatformMetaRules;
+use App\Support\Social\PublishContentValidator;
+use App\Support\Social\ThreadProgress;
+use App\Support\Social\ThreadsPoll;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 
 class ThreadsPublisher
 {
-    use HasSocialHttpClient;
+    use HasSocialHttpClient, PublishesThreads;
 
     private const int MEDIA_PUBLICATION_MAX_ATTEMPTS = 3;
 
@@ -31,63 +41,101 @@ class ThreadsPublisher
         $this->baseUrl = config('trypost.platforms.threads.graph_api');
     }
 
-    public function publish(PostPlatform $postPlatform): array
+    public function publish(Post $post): array
     {
-        $this->validateContentLength($postPlatform);
+        PublishContentValidator::validate($post);
 
-        $content = $postPlatform->post->content ? app(ContentSanitizer::class)->sanitize($postPlatform->post->content, $postPlatform->platform) : null;
+        if ($post->content_type === ContentType::ThreadsGhostPost && $post->mediaItems->isNotEmpty()) {
+            throw new ThreadsPublishException(
+                userMessage: __('posts.form.warnings.text_only'),
+                category: ErrorCategory::MediaFormat,
+            );
+        }
 
-        $account = $postPlatform->socialAccount;
+        $content = app(ContentSanitizer::class)->forPost($post);
+
+        $account = $post->socialAccount;
 
         if ($account->needsProactiveTokenRefresh()) {
             app(ConnectionVerifier::class)->refreshToken($account);
         }
 
+        $rootHash = ThreadProgress::hash((string) $content, $post->mediaItems->map(fn (MediaItem $item): string => $item->id)->all());
+
+        return $this->publishThread(
+            $post,
+            $rootHash,
+            fn (): array => $this->publishSegment($account, $content, $post->mediaItems, $this->containerOptions($post, $content)),
+            fn (string $text, Collection $media, array $parent, array $root, ?array $poll): array => $this->publishReply($account, $text, $media, $parent, $poll),
+        );
+    }
+
+    /**
+     * A reply of the thread, under the post before it, with its own poll.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @param  array<string, mixed>  $parent
+     * @param  array<string, mixed>|null  $poll
+     * @return array{id: string, url: ?string}
+     */
+    private function publishReply(SocialAccount $account, string $text, Collection $media, array $parent, ?array $poll): array
+    {
+        $options = ['reply_to_id' => (string) data_get($parent, 'id')];
+
+        if (filled($poll)) {
+            $options['poll_attachment'] = $this->pollAttachment($text, $media->isNotEmpty(), ['poll' => $poll]);
+        }
+
+        return $this->publishSegment($account, $text, $media, $options);
+    }
+
+    /**
+     * One post of the thread: text, a single image or video, or a carousel,
+     * with the options of its own container.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @param  array<string, mixed>  $options
+     * @return array{id: string, url: ?string}
+     */
+    private function publishSegment(SocialAccount $account, ?string $content, Collection $media, array $options): array
+    {
         $userId = $account->platform_user_id;
         $accessToken = $account->access_token;
 
-        $media = $postPlatform->post->mediaItems;
-
-        // Text only post
         if ($media->isEmpty()) {
-            if (empty($content)) {
+            if (blank($content)) {
                 throw new ThreadsPublishException(
                     userMessage: 'Threads text posts require content. Please add text to your post.',
                     category: ErrorCategory::MediaFormat,
                 );
             }
 
-            return $this->publishTextPost($userId, $accessToken, $content);
-        }
-
-        $firstMedia = $media->first();
-        $isVideo = $firstMedia->isVideo();
-
-        // Single media
-        if ($media->count() === 1) {
-            if ($isVideo) {
-                return $this->publishMediaWithRetry(
-                    fn (): array => $this->publishVideoPost($userId, $accessToken, $content, $firstMedia),
-                );
-            }
-
             return $this->publishMediaWithRetry(
-                fn (): array => $this->publishImagePost($userId, $accessToken, $content, $firstMedia),
+                fn (): array => $this->publishTextPost($userId, $accessToken, $content, $options),
             );
         }
 
-        // Multiple media - carousel
+        if ($media->count() === 1) {
+            return $this->publishMediaWithRetry(
+                fn (): array => $this->publishSingleMedia($userId, $accessToken, $content, $media->first(), $options),
+            );
+        }
+
         return $this->publishMediaWithRetry(
-            fn (): array => $this->publishCarousel($userId, $accessToken, $content, $media),
+            fn (): array => $this->publishCarousel($userId, $accessToken, $content, $media, $options),
         );
     }
 
-    private function publishTextPost(string $userId, string $accessToken, string $content): array
+    /**
+     * @param  array<string, mixed>  $options
+     */
+    private function publishTextPost(string $userId, string $accessToken, string $content, array $options): array
     {
         // Step 1: Create container
         $containerResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", [
             'media_type' => 'TEXT',
             'text' => $content,
+            ...$options,
             'access_token' => $accessToken,
         ]);
 
@@ -108,64 +156,27 @@ class ThreadsPublisher
             );
         }
 
-        // Step 2: Publish
-        return $this->publishContainer($userId, $accessToken, $containerId);
-    }
-
-    private function publishImagePost(string $userId, string $accessToken, ?string $content, $media): array
-    {
-        // Step 1: Create container
-        $params = [
-            'media_type' => 'IMAGE',
-            'image_url' => $media->url,
-            'text' => $content,
-            'access_token' => $accessToken,
-        ];
-
-        $alt = $media->altTextFor(Platform::Threads);
-
-        if ($alt !== null) {
-            $params['alt_text'] = $alt;
-        }
-
-        $containerResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", $params);
-
-        if ($containerResponse->failed()) {
-            Log::error('Threads image container creation failed', [
-                'status' => $containerResponse->status(),
-                'body' => $this->redactResponseBody($containerResponse->body()),
-            ]);
-            $this->handleApiError($containerResponse);
-        }
-
-        $containerId = $containerResponse->json()['id'] ?? null;
-
-        if (! $containerId) {
-            throw new ThreadsPublishException(
-                userMessage: 'Threads did not accept the image. Please try again.',
-                category: ErrorCategory::ServerError,
-            );
-        }
-
-        // Step 2: Wait for image processing
         $this->waitForMediaProcessing($containerId, $accessToken);
 
-        // Step 3: Publish
         return $this->publishContainer($userId, $accessToken, $containerId);
     }
 
-    private function publishVideoPost(string $userId, string $accessToken, ?string $content, $media): array
+    /**
+     * @param  array<string, mixed>  $options
+     */
+    private function publishSingleMedia(string $userId, string $accessToken, ?string $content, MediaItem $media, array $options): array
     {
-        // Step 1: Create container
+        $kind = $media->isVideo() ? 'video' : 'image';
+
         $containerResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", [
-            'media_type' => 'VIDEO',
-            'video_url' => $media->url,
+            ...$this->mediaParams($media),
             'text' => $content,
+            ...$options,
             'access_token' => $accessToken,
         ]);
 
         if ($containerResponse->failed()) {
-            Log::error('Threads video container creation failed', [
+            Log::error("Threads {$kind} container creation failed", [
                 'status' => $containerResponse->status(),
                 'body' => $this->redactResponseBody($containerResponse->body()),
             ]);
@@ -176,61 +187,80 @@ class ThreadsPublisher
 
         if (! $containerId) {
             throw new ThreadsPublishException(
-                userMessage: 'Threads did not accept the video. Please try again.',
+                userMessage: "Threads did not accept the {$kind}. Please try again.",
                 category: ErrorCategory::ServerError,
             );
         }
 
-        // Wait for video processing
         $this->waitForMediaProcessing($containerId, $accessToken);
 
-        // Step 2: Publish
         return $this->publishContainer($userId, $accessToken, $containerId);
     }
 
-    private function publishCarousel(string $userId, string $accessToken, ?string $content, $mediaCollection): array
+    /**
+     * The container fields of one image or video: its type, its URL and its
+     * alt text, which Threads takes on both.
+     *
+     * @return array<string, string>
+     */
+    private function mediaParams(MediaItem $media): array
+    {
+        $params = $this->mediaSource($media);
+        $alt = $media->altTextFor(Platform::Threads);
+
+        if (blank($alt)) {
+            return $params;
+        }
+
+        return [...$params, 'alt_text' => $alt];
+    }
+
+    /**
+     * @return array{media_type: string, video_url?: string, image_url?: string}
+     */
+    private function mediaSource(MediaItem $media): array
+    {
+        if ($media->isVideo()) {
+            return ['media_type' => 'VIDEO', 'video_url' => $media->url];
+        }
+
+        return ['media_type' => 'IMAGE', 'image_url' => $media->url];
+    }
+
+    /**
+     * @param  Collection<int, MediaItem>  $mediaCollection
+     * @param  array<string, mixed>  $options
+     */
+    private function publishCarousel(string $userId, string $accessToken, ?string $content, Collection $mediaCollection, array $options): array
     {
         // Step 1: Create containers for each media item
         $childContainers = [];
 
         foreach ($mediaCollection as $media) {
-            $isVideo = $media->isVideo();
-
-            $params = [
+            $containerResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", [
+                ...$this->mediaParams($media),
                 'is_carousel_item' => 'true',
                 'access_token' => $accessToken,
-            ];
-
-            if ($isVideo) {
-                $params['media_type'] = 'VIDEO';
-                $params['video_url'] = $media->url;
-            } else {
-                $params['media_type'] = 'IMAGE';
-                $params['image_url'] = $media->url;
-
-                $alt = $media->altTextFor(Platform::Threads);
-
-                if ($alt !== null) {
-                    $params['alt_text'] = $alt;
-                }
-            }
-
-            $containerResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", $params);
+            ]);
 
             if ($containerResponse->failed()) {
                 Log::error('Threads carousel item creation failed', [
+                    'status' => $containerResponse->status(),
                     'body' => $this->redactResponseBody($containerResponse->body()),
                 ]);
 
-                continue;
+                $this->handleApiError($containerResponse);
             }
 
-            $childId = $containerResponse->json()['id'] ?? null;
+            $childId = (string) $containerResponse->json('id');
 
-            if (! $childId) {
+            if (blank($childId)) {
                 Log::error('Threads carousel item creation returned no ID', ['body' => $this->redactResponseBody($containerResponse->body())]);
 
-                continue;
+                throw new ThreadsPublishException(
+                    userMessage: 'Threads did not accept a carousel item. Please try again.',
+                    category: ErrorCategory::ServerError,
+                );
             }
 
             // Wait for media processing (both images and videos)
@@ -239,18 +269,12 @@ class ThreadsPublisher
             $childContainers[] = $childId;
         }
 
-        if (empty($childContainers)) {
-            throw new ThreadsPublishException(
-                userMessage: 'Failed to create any carousel items',
-                category: ErrorCategory::ServerError,
-            );
-        }
-
         // Step 2: Create carousel container
         $carouselResponse = $this->socialHttp()->post("{$this->baseUrl}/{$userId}/threads", [
             'media_type' => 'CAROUSEL',
             'text' => $content,
             'children' => implode(',', $childContainers),
+            ...$options,
             'access_token' => $accessToken,
         ]);
 
@@ -324,22 +348,28 @@ class ThreadsPublisher
             $this->handleApiError($publishResponse);
         }
 
-        $mediaId = $publishResponse->json()['id'] ?? null;
+        $mediaId = (string) $publishResponse->json('id');
 
-        if (! $mediaId) {
+        if (blank($mediaId)) {
             throw new ThreadsPublishException(
                 userMessage: 'Threads did not accept the post. Please publish again.',
                 category: ErrorCategory::ServerError,
             );
         }
 
-        // Get permalink
-        $permalinkResponse = $this->socialHttp()->get("{$this->baseUrl}/{$mediaId}", [
-            'fields' => 'permalink',
-            'access_token' => $accessToken,
-        ]);
+        try {
+            $permalinkResponse = $this->socialHttp()->get("{$this->baseUrl}/{$mediaId}", [
+                'fields' => 'permalink',
+                'access_token' => $accessToken,
+            ]);
+        } catch (ConnectionException) {
+            return [
+                'id' => $mediaId,
+                'url' => null,
+            ];
+        }
 
-        $permalink = $permalinkResponse->json()['permalink'] ?? null;
+        $permalink = $permalinkResponse->json('permalink');
 
         return [
             'id' => $mediaId,
@@ -391,6 +421,51 @@ class ThreadsPublisher
             userMessage: 'Threads took too long to process the media. Please try again.',
             category: ErrorCategory::ServerError,
         );
+    }
+
+    /**
+     * What the container takes besides the text and media: a ghost post is
+     * marked as one, a poll carries its choices, and a post its topic.
+     *
+     * @return array<string, mixed>
+     */
+    private function containerOptions(Post $post, ?string $content): array
+    {
+        if ($post->content_type === ContentType::ThreadsGhostPost) {
+            return ['is_ghost_post' => 'true'];
+        }
+
+        if ($post->content_type === ContentType::ThreadsPoll) {
+            return [...$this->postOptions($post), 'poll_attachment' => $this->pollAttachment($content, $post->mediaItems->isNotEmpty(), $post->meta)];
+        }
+
+        return $this->postOptions($post);
+    }
+
+    /**
+     * A poll goes on a text post or reply only, with its question and choices,
+     * sent as a JSON string as the Threads docs show it (like Instagram's
+     * nested parameters).
+     */
+    private function pollAttachment(?string $content, bool $hasMedia, ?array $meta): string
+    {
+        $violation = ThreadsPoll::publishViolation($content, $hasMedia, $meta);
+
+        if (filled($violation)) {
+            throw new ThreadsPublishException(userMessage: $violation, category: ErrorCategory::ContentPolicy);
+        }
+
+        return (string) json_encode(ThreadsPoll::payload($meta));
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function postOptions(Post $post): array
+    {
+        $topicTag = PostPlatformMetaRules::threadsTopicTag((string) data_get($post->meta, 'topic_tag'));
+
+        return $topicTag === '' ? [] : ['topic_tag' => $topicTag];
     }
 
     private function handleApiError(Response $response): never

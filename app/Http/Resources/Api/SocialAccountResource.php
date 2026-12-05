@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources\Api;
 
+use App\Support\ChannelPermissions;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -19,8 +20,14 @@ class SocialAccountResource extends JsonResource
             'platform' => $this->platform?->value,
             'display_name' => $this->display_name,
             'username' => $this->username,
-            'is_active' => $this->is_active,
             'status' => $this->status?->value,
+            'has_posting_schedule' => $this->hasPostingSchedule(),
+            'timezone' => $this->timezone,
+            'posting_goal' => $this->posting_goal,
+            'max_content_length' => $this->maxContentLength(),
+            'long_posts' => $this->hasXLongPosts(),
+            'verified_badge' => $this->verified_badge,
+            'missing_permissions' => collect(ChannelPermissions::missing($this->resource))->keys()->all(),
         ];
     }
 }

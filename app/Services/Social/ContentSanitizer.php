@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace App\Services\Social;
 
 use App\Enums\SocialAccount\Platform;
+use App\Models\Post;
 use App\Support\LinkTlds;
+use Illuminate\Support\Str;
 
 class ContentSanitizer
 {
@@ -23,11 +25,24 @@ class ContentSanitizer
      */
     private const LINK_PATTERN = '~(^|[^\p{L}\p{N}\p{M}_@/.])((?:https?://(?:[^\s/@]+@)?)?(?:www\.)?)((?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}\p{M}])?\.)+([\p{L}\p{N}\p{M}-]{2,63}))(?![\p{L}\p{N}\p{M}-])((?:/\S*)?)~iu';
 
+    private const TAG_BODY = '/?[a-z][^<>]*>';
+
+    private const TYPED_BRACKET_PATTERN = '~<(?!'.self::TAG_BODY.')~i';
+
+    /**
+     * The post's text as its network receives it, or null when it has none.
+     */
+    public function forPost(Post $post): ?string
+    {
+        return filled($post->content) ? $this->sanitize($post->content, $post->platform) : null;
+    }
+
     public function sanitize(string $content, Platform $platform): string
     {
+        $content = $this->escapeTypedBrackets($content);
+
         return match ($platform) {
             Platform::LinkedIn, Platform::LinkedInPage => $this->convertBoldAndStrip($content),
-            Platform::Mastodon => $this->stripUnsafeHtml($content),
             Platform::Telegram => $this->toTelegramHtml($content),
             Platform::X => $this->defuseLinks($this->stripHtml($content)),
             default => $this->stripHtml($content),
@@ -36,16 +51,13 @@ class ContentSanitizer
 
     /**
      * The content as a reader will see it, which is what a character limit applies
-     * to. Mirrors {@see self::sanitize()} arm for arm, because only two of them
-     * leave markup behind:
+     * to. Mirrors {@see self::sanitize()} arm for arm, because only one of them
+     * leaves markup behind:
      *
      * - Telegram is handed HTML with entities escaped for `parse_mode=HTML`, so its
      *   tags and entities both resolve away — `&amp;` renders as one character.
-     * - Mastodon keeps an HTML subset but its sanitizer already decoded entities, so
-     *   only the tags come off. Decoding again would eat a literal `&amp;` the user
-     *   typed and undercount the post.
-     * - Everything else, X included, is already plain text: the defused form is
-     *   literally what gets posted, so it counts as-is.
+     * - Everything else, X and Mastodon included, is already plain text: the
+     *   defused form is literally what gets posted, so it counts as-is.
      */
     public function displayText(string $content, Platform $platform): string
     {
@@ -53,9 +65,33 @@ class ContentSanitizer
 
         return match ($platform) {
             Platform::Telegram => html_entity_decode(strip_tags($sanitized), ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-            Platform::Mastodon => strip_tags($sanitized),
             default => $sanitized,
         };
+    }
+
+    /**
+     * The content without editor markup, before any network-specific rule.
+     */
+    public function plainText(string $content): string
+    {
+        return $this->stripHtml($this->escapeTypedBrackets($content));
+    }
+
+    /**
+     * The composer stores plain text, so a `<` that does not open a tag is
+     * something the person typed (`I <3 TryPost`, `price < 10`). It becomes
+     * `&lt;`, or stripping tags would drop everything after it. Tags, from the
+     * former rich editor in older posts or typed, are still removed.
+     */
+    private function escapeTypedBrackets(string $content): string
+    {
+        return preg_replace(self::TYPED_BRACKET_PATTERN, '&lt;', $content) ?? $content;
+    }
+
+    /** Pass the text X receives (`sanitize()`): a defused link no longer matches. */
+    public function containsXLink(string $text): bool
+    {
+        return $this->withLinksDefused($text) !== $text;
     }
 
     /**
@@ -70,26 +106,39 @@ class ContentSanitizer
      */
     private function defuseLinks(string $content): string
     {
-        if (! config('trypost.platforms.x.defuse_links')) {
+        if (! config()->boolean('trypost.platforms.x.defuse_links')) {
             return $content;
         }
 
-        $defused = preg_replace_callback(
-            self::LINK_PATTERN,
-            function (array $matches): string {
-                [$whole, $boundary, $prefix, $host, $tld] = $matches;
-                $path = $matches[5] ?? '';
+        return $this->withLinksDefused($content);
+    }
 
-                if ($prefix === '' && ! LinkTlds::has($tld)) {
-                    return $whole;
-                }
+    private function withLinksDefused(string $content): string
+    {
+        return Str::replaceMatches(self::LINK_PATTERN, fn (array $match): string => $this->defuse($match), $content) ?? $content;
+    }
 
-                return $boundary.str_replace('.', '(.)', $host).$path;
-            },
-            $content,
-        );
+    /** @param  array<int, string>  $match */
+    private function defuse(array $match): string
+    {
+        [$whole, $boundary, $prefix, $host, $tld, $path] = $match;
 
-        return $defused ?? $content;
+        if (! $this->isLink($prefix, $tld)) {
+            return $whole;
+        }
+
+        $brokenHost = Str::replace('.', '(.)', $host);
+
+        return "{$boundary}{$brokenHost}{$path}";
+    }
+
+    private function isLink(string $prefix, string $tld): bool
+    {
+        if (filled($prefix)) {
+            return true;
+        }
+
+        return LinkTlds::has($tld);
     }
 
     /**
@@ -98,12 +147,7 @@ class ContentSanitizer
      */
     private function toTelegramHtml(string $content): string
     {
-        // Block elements → newlines (Telegram HTML has no <p>/<br>/<li>).
-        $content = preg_replace('/<p[^>]*>/i', '', $content);
-        $content = str_replace('</p>', "\n", $content);
-        $content = preg_replace('/<br\s*\/?>/i', "\n", $content);
-        $content = preg_replace('/<li[^>]*>/i', '- ', $content);
-        $content = str_replace('</li>', "\n", $content);
+        $content = $this->blocksToLines($content);
 
         // Normalize to Telegram's tag names, then keep only its allowlist.
         $content = preg_replace(['/<(\/?)strong>/i', '/<(\/?)em>/i'], ['<$1b>', '<$1i>'], $content);
@@ -122,16 +166,7 @@ class ContentSanitizer
 
     private function stripHtml(string $content): string
     {
-        // Convert <p> tags to newlines
-        $content = preg_replace('/<p[^>]*>/i', '', $content);
-        $content = str_replace('</p>', "\n", $content);
-
-        // Convert <br> to newlines
-        $content = preg_replace('/<br\s*\/?>/i', "\n", $content);
-
-        // Convert list items to dash prefix
-        $content = preg_replace('/<li[^>]*>/i', '- ', $content);
-        $content = str_replace('</li>', "\n", $content);
+        $content = $this->blocksToLines($content);
 
         // Strip remaining HTML tags
         $content = strip_tags($content);
@@ -145,15 +180,17 @@ class ContentSanitizer
         return trim($content);
     }
 
-    private function stripUnsafeHtml(string $content): string
+    /**
+     * Block markup of older rich-editor posts as line breaks: a paragraph,
+     * heading, quote or line break ends a line and a list item starts with a dash.
+     */
+    private function blocksToLines(string $content): string
     {
-        // Mastodon accepts a subset of HTML: p, strong, em, a, br, span
-        $content = strip_tags($content, ['p', 'strong', 'em', 'b', 'i', 'a', 'br', 'span']);
-
-        // Decode HTML entities that aren't part of allowed tags
-        $content = html_entity_decode($content, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-
-        return trim($content);
+        return (string) preg_replace(
+            ['~<p\b[^>]*>~i', '~<li\b[^>]*>~i', '~<br\s*/?>|</(?:p|li|div|h[1-6]|blockquote)>~i'],
+            ['', '- ', "\n"],
+            $content,
+        );
     }
 
     private function convertBoldAndStrip(string $content): string

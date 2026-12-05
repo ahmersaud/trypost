@@ -6,13 +6,20 @@ namespace App\Services;
 
 use App\Jobs\PostHog\SendEvent;
 use App\Models\Account;
+use App\Support\Admin\Impersonation;
 use Illuminate\Support\Facades\Log;
+use PostHog\PostHog;
+use RuntimeException;
 use Throwable;
 
 class PostHogService
 {
     public static function isEnabled(): bool
     {
+        if (Impersonation::isActive()) {
+            return false;
+        }
+
         return (bool) config('services.posthog.enabled')
             && (bool) config('services.posthog.api_key');
     }
@@ -25,6 +32,10 @@ class PostHogService
      */
     public static function shouldTrack(): bool
     {
+        if (Impersonation::isActive()) {
+            return false;
+        }
+
         return self::isEnabled() || app()->environment('local');
     }
 
@@ -103,6 +114,31 @@ class PostHogService
             Log::warning('PostHogService: failed to group identify', [
                 'error' => $e->getMessage(),
             ]);
+        }
+    }
+
+    /**
+     * Send a group update in the current job so its uniqueness and overlap
+     * locks remain held until PostHog has accepted the latest snapshot.
+     *
+     * @param  array<string, mixed>  $properties
+     */
+    public function groupIdentifyNow(string $groupType, string $groupKey, array $properties = []): void
+    {
+        $payload = [
+            'groupType' => $groupType,
+            'groupKey' => $groupKey,
+            'properties' => $properties,
+        ];
+
+        $this->logLocally('groupIdentify', $payload);
+
+        if (! self::isEnabled()) {
+            return;
+        }
+
+        if (! PostHog::groupIdentify($payload) || ! PostHog::flush()) {
+            throw new RuntimeException('PostHog group identify failed.');
         }
     }
 

@@ -4,45 +4,39 @@ declare(strict_types=1);
 
 namespace App\Services\Social\Concerns;
 
-use App\Models\PostPlatform;
-use App\Services\Social\ContentSanitizer;
 use App\Services\Social\TokenRedactor;
-use Exception;
 use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
+use Throwable;
 
 trait HasSocialHttpClient
 {
+    private bool $interactiveHttp = false;
+
     /**
-     * Measures the sanitized content — the exact string the publisher sends —
-     * rather than the stored draft. The two differ by more than markup: X
-     * defusing rewrites URLs, Telegram escapes entities, and every platform
-     * strips HTML the editor stored. Checking the raw draft both rejected
-     * posts that would have fit and let through posts the network rejects.
+     * A copy for reads a person is waiting on (the composer): each call gives
+     * up after a few seconds and a 429 is not retried, so one slow or
+     * rate-limited network cannot hold the page.
      */
-    protected function validateContentLength(PostPlatform $postPlatform): void
+    public function interactive(): static
     {
-        $raw = $postPlatform->post->content ?? '';
-        $content = app(ContentSanitizer::class)->displayText($raw, $postPlatform->platform);
+        $copy = clone $this;
+        $copy->interactiveHttp = true;
 
-        if ($postPlatform->platform->contentOverflow($content) === 0) {
-            return;
-        }
-
-        $maxLength = $postPlatform->platform->maxContentLength();
-        $contentLength = mb_strlen($content);
-
-        throw new Exception(
-            "Content exceeds {$postPlatform->platform->label()} limit of {$maxLength} characters ({$contentLength} provided)."
-        );
+        return $copy;
     }
 
     protected function socialHttp(): PendingRequest
     {
+        if ($this->interactiveHttp) {
+            return Http::connectTimeout(3)->timeout(5);
+        }
+
         return Http::retry(
             times: 3,
             sleepMilliseconds: 5000,
-            when: fn ($exception, $request) => ($exception->response ?? null)?->status() === 429,
+            when: fn (Throwable $exception): bool => $exception instanceof RequestException && $exception->response->tooManyRequests(),
             throw: false,
         )->timeout(120);
     }

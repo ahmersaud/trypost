@@ -6,16 +6,26 @@ namespace App\Services\Social;
 
 use App\Dto\MediaItem;
 use App\Enums\Media\Type as MediaType;
+use App\Enums\PostPlatform\ContentType;
 use App\Enums\SocialAccount\Platform;
+use App\Enums\X\MediaProcessingState;
+use App\Exceptions\PlatformUnavailableException;
 use App\Exceptions\Social\ErrorCategory;
 use App\Exceptions\Social\XPublishException;
-use App\Models\PostPlatform;
+use App\Models\Post;
 use App\Services\Media\MediaOptimizer;
 use App\Services\Social\Concerns\HasSocialHttpClient;
+use App\Services\Social\Concerns\PublishesThreads;
+use App\Support\Social\MediaDownload;
+use App\Support\Social\PublishCheckpoint;
+use App\Support\Social\PublishContentValidator;
+use App\Support\Social\ThreadProgress;
+use App\Support\Social\XPoll;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Response;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\File;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Sleep;
 use Throwable;
@@ -23,66 +33,195 @@ use Throwable;
 class XPublisher
 {
     use HasSocialHttpClient;
+    use PublishesThreads;
 
     private string $baseUrl;
 
     private string $accessToken;
+
+    private const int MEDIA_PROCESSING_RETRY_DELAY_SECONDS = 60;
+
+    private const int MEDIA_PROCESSING_MAX_RETRIES = 30;
+
+    /**
+     * The longest wait between two status checks, whatever check_after_secs
+     * asks for, so 20 checks stay inside the publish job's timeout. Media
+     * still processing after them is rescheduled.
+     */
+    private const int MEDIA_STATUS_MAX_WAIT_SECONDS = 30;
+
+    /** @var array<string, string> */
+    private array $uploadedMedia = [];
+
+    private ?string $currentMediaItemId = null;
 
     public function __construct()
     {
         $this->baseUrl = config('trypost.platforms.x.api');
     }
 
-    public function publish(PostPlatform $postPlatform): array
+    public function publish(Post $post): array
     {
-        $this->validateContentLength($postPlatform);
+        PublishContentValidator::validate($post);
 
-        $content = $postPlatform->post->content ? app(ContentSanitizer::class)->sanitize($postPlatform->post->content, $postPlatform->platform) : null;
+        $content = app(ContentSanitizer::class)->forPost($post);
 
-        $account = $postPlatform->socialAccount;
+        $account = $post->socialAccount;
 
         if ($account->needsProactiveTokenRefresh()) {
             app(ConnectionVerifier::class)->refreshToken($account);
         }
 
         $this->accessToken = $account->access_token;
+        $this->uploadedMedia = PublishCheckpoint::xMedia($post->error_context);
 
-        $data = [];
+        $rootHash = ThreadProgress::hash((string) $content, $post->mediaItems->map(fn (MediaItem $item): string => $item->id)->all());
 
-        if (! empty($content)) {
-            $data['text'] = $content;
+        return $this->publishThread(
+            $post,
+            $rootHash,
+            fn (): array => $this->publishRoot($post, $content),
+            fn (string $text, Collection $media, array $parent, array $root, ?array $poll): array => $this->publishReply($text, $media, $parent, $poll, $account->username),
+        );
+    }
+
+    /**
+     * @return array{id: string, url: ?string}
+     */
+    private function publishRoot(Post $post, ?string $content): array
+    {
+        $isPoll = $post->content_type === ContentType::XPoll;
+        $data = $this->withText($content, $this->attachments($content, $post->mediaItems, $isPoll, $post->meta));
+
+        if (data_get($post->meta, 'is_ai_generated') === true) {
+            $data['made_with_ai'] = true;
         }
 
-        $mediaIds = [];
-        $media = $postPlatform->post->mediaItems;
-
-        if ($media->isNotEmpty()) {
-            foreach ($media as $mediaItem) {
-                $uploadedMedia = $this->uploadMedia($mediaItem);
-
-                // v2 API returns data.id, v1 returns media_id
-                $mediaId = data_get($uploadedMedia, 'data.id', data_get($uploadedMedia, 'media_id'));
-                if ($mediaId) {
-                    // X expects media_ids as strings in the tweets payload.
-                    $mediaIds[] = (string) $mediaId;
-                    $this->uploadAltText((string) $mediaId, $mediaItem);
-                }
-            }
-        }
-
-        if (! empty($mediaIds)) {
-            $data['media'] = [
-                'media_ids' => $mediaIds,
-            ];
-        }
-
-        if (empty($content) && empty($mediaIds)) {
+        if (blank($content) && ! isset($data['media'])) {
             throw new XPublishException(
                 userMessage: 'X posts require either text or media. Please add content to your post.',
                 category: ErrorCategory::MediaFormat,
             );
         }
 
+        return $this->createTweet($data, $post->socialAccount->username);
+    }
+
+    /**
+     * A reply of the thread, under the post before it.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @param  array<string, mixed>  $parent
+     * @param  array<string, mixed>|null  $poll
+     * @return array{id: string, url: ?string}
+     */
+    private function publishReply(string $text, Collection $media, array $parent, ?array $poll, string $username): array
+    {
+        $data = $this->withText($text, [
+            ...$this->attachments($text, $media, filled($poll), ['poll' => $poll]),
+            'reply' => ['in_reply_to_tweet_id' => (string) data_get($parent, 'id')],
+        ]);
+
+        return $this->createTweet($data, $username);
+    }
+
+    /**
+     * The tweet's fields, led by its text when it has any.
+     *
+     * @param  array<string, mixed>  $fields
+     * @return array<string, mixed>
+     */
+    private function withText(?string $text, array $fields): array
+    {
+        if (blank($text)) {
+            return $fields;
+        }
+
+        return ['text' => $text, ...$fields];
+    }
+
+    /**
+     * What a post of the thread attaches: its poll, or its media.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @return array<string, mixed>
+     */
+    private function attachments(?string $text, Collection $media, bool $isPoll, ?array $meta): array
+    {
+        if ($isPoll) {
+            return ['poll' => $this->pollPayload($text, $media, $meta)];
+        }
+
+        return $this->mediaPayload($media);
+    }
+
+    /**
+     * A poll, on the post or on a reply, needs its question (that post's text),
+     * distinct choices and a length, and cannot carry media. `$meta` holds the
+     * poll under `poll`: the post's meta, or the reply itself.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @return array{options: list<string>, duration_minutes: int}
+     */
+    private function pollPayload(?string $question, Collection $media, ?array $meta): array
+    {
+        $violation = XPoll::publishViolation($question, $media->isNotEmpty(), $meta);
+
+        if (filled($violation)) {
+            throw new XPublishException(userMessage: $violation, category: ErrorCategory::ContentPolicy);
+        }
+
+        return XPoll::payload($meta);
+    }
+
+    /**
+     * Uploads the media and returns the tweet's `media` field, empty when
+     * nothing uploaded.
+     *
+     * @param  Collection<int, MediaItem>  $media
+     * @return array{media?: array{media_ids: list<string>}}
+     */
+    private function mediaPayload(Collection $media): array
+    {
+        $mediaIds = [];
+
+        foreach ($media as $mediaItem) {
+            $this->currentMediaItemId = $mediaItem->id;
+            $mediaId = $this->uploadedMedia[$mediaItem->id] ?? null;
+
+            if ($mediaId !== null && ! $this->isKnownMedia($mediaId)) {
+                unset($this->uploadedMedia[$mediaItem->id]);
+                $mediaId = null;
+            }
+
+            if ($mediaId !== null) {
+                $this->waitForProcessing($mediaId);
+            } else {
+                $mediaId = data_get($this->uploadMedia($mediaItem), 'data.id');
+            }
+
+            if (! $mediaId) {
+                throw new XPublishException(
+                    userMessage: 'X did not accept the media upload. Please try again.',
+                    category: ErrorCategory::ServerError,
+                );
+            }
+
+            $this->uploadedMedia[$mediaItem->id] = (string) $mediaId;
+            // X expects media_ids as strings in the tweets payload.
+            $mediaIds[] = (string) $mediaId;
+            $this->uploadAltText((string) $mediaId, $mediaItem);
+        }
+
+        return $mediaIds === [] ? [] : ['media' => ['media_ids' => $mediaIds]];
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array{id: string, url: ?string}
+     */
+    private function createTweet(array $data, ?string $username): array
+    {
         $response = $this->getHttpClient()
             ->post("{$this->baseUrl}/tweets", $data);
 
@@ -94,12 +233,11 @@ class XPublisher
             $this->handleApiError($response);
         }
 
-        $responseData = $response->json();
-        $tweetId = $responseData['data']['id'] ?? null;
+        $tweetId = $response->json('data.id');
 
         return [
             'id' => $tweetId ?? 'unknown',
-            'url' => $tweetId ? "https://x.com/{$account->username}/status/{$tweetId}" : null,
+            'url' => $tweetId ? "https://x.com/{$username}/status/{$tweetId}" : null,
         ];
     }
 
@@ -147,23 +285,31 @@ class XPublisher
         }
     }
 
+    private function downloadKeepingUploadedMedia(string $url): ?string
+    {
+        try {
+            return MediaDownload::toTempFile($url, 'x_media_');
+        } catch (PlatformUnavailableException $exception) {
+            $exception->context[PublishCheckpoint::X_MEDIA] = $this->uploadedMedia;
+
+            throw $exception;
+        }
+    }
+
     private function uploadMedia($mediaItem): ?array
     {
         $mimeType = $mediaItem->mime_type;
 
-        // Download to temp file (memory-safe)
-        $tempFile = tempnam(sys_get_temp_dir(), 'x_media_');
+        $tempFile = $this->downloadKeepingUploadedMedia($mediaItem->url);
+
+        if (blank($tempFile)) {
+            throw new XPublishException(
+                userMessage: __('posts.errors.media_unavailable', ['platform' => Platform::X->label()]),
+                category: ErrorCategory::ServerError,
+            );
+        }
 
         try {
-            $downloadResponse = Http::withOptions(['sink' => $tempFile])->timeout(600)->get($mediaItem->url);
-
-            if ($downloadResponse->failed()) {
-                throw new XPublishException(
-                    userMessage: 'Could not fetch the media to upload to X. Please try again.',
-                    category: ErrorCategory::ServerError,
-                );
-            }
-
             if (blank($mimeType)) {
                 $mimeType = File::mimeType($tempFile) ?: null;
             }
@@ -179,12 +325,12 @@ class XPublisher
             if (MediaType::classify($mimeType) === MediaType::Image && ! MediaType::isGif($mimeType)) {
                 $optimizer = app(MediaOptimizer::class);
                 $optimizedPath = $optimizer->optimizeImage($tempFile, Platform::X);
-                @unlink($tempFile);
+                File::delete($tempFile);
                 $tempFile = $optimizedPath;
                 $mimeType = 'image/jpeg';
             }
 
-            $fileSize = filesize($tempFile);
+            $fileSize = File::size($tempFile);
             $mediaCategory = $this->getMediaCategory($mimeType);
 
             $isVideo = MediaType::classify($mimeType) === MediaType::Video;
@@ -223,7 +369,7 @@ class XPublisher
 
             return $response->json();
         } finally {
-            @unlink($tempFile);
+            File::delete($tempFile);
         }
     }
 
@@ -253,7 +399,7 @@ class XPublisher
         }
 
         $initData = $initResponse->json();
-        $mediaId = $initData['data']['id'] ?? $initData['media_id'] ?? null;
+        $mediaId = data_get($initData, 'data.id');
 
         if (! $mediaId) {
             throw new XPublishException(
@@ -265,7 +411,7 @@ class XPublisher
         // APPEND - Read from temp file in 1MB chunks. Matches the
         // twitter-api-v2 SDK default and X's own quickstart examples;
         // larger chunks (we previously used 5MB) trigger 413 at the X
-        // edge with an empty body, surfacing as "An unknown X error".
+        // edge with an empty body.
         $chunkSize = 1024 * 1024;
         $handle = fopen($tempFile, 'r');
         $index = 0;
@@ -323,7 +469,7 @@ class XPublisher
 
         // Videos/GIFs (and any finalize that reports processing_info) must finish
         // before we attach the media_id to a tweet — otherwise X returns
-        // invalid-request / invalid media IDs.
+        // ProblemType::InvalidRequest / invalid media IDs.
         $processingInfo = data_get($finalizeData, 'data.processing_info')
             ?? data_get($finalizeData, 'processing_info');
 
@@ -363,6 +509,49 @@ class XPublisher
         return null;
     }
 
+    private function isKnownMedia(string $mediaId): bool
+    {
+        $response = $this->mediaStatus($mediaId);
+
+        if (in_array($response->status(), [400, 404], true)) {
+            return false;
+        }
+
+        if ($response->serverError()) {
+            throw new PlatformUnavailableException(
+                message: "X returned {$response->status()} checking media {$mediaId}",
+                httpStatus: $response->status(),
+            );
+        }
+
+        if ($response->failed()) {
+            $this->handleApiError($response);
+        }
+
+        return true;
+    }
+
+    private function mediaStatus(string $mediaId): Response
+    {
+        try {
+            return $this->getHttpClient()
+                ->get("{$this->baseUrl}/media/upload", [
+                    'media_id' => $mediaId,
+                    'command' => 'STATUS',
+                ]);
+        } catch (ConnectionException $e) {
+            throw new PlatformUnavailableException(
+                message: "X media status check failed to connect: {$e->getMessage()}",
+                context: [
+                    PublishCheckpoint::X_MEDIA => [
+                        ...$this->uploadedMedia,
+                        ...($this->currentMediaItemId !== null ? [$this->currentMediaItemId => $mediaId] : []),
+                    ],
+                ],
+            );
+        }
+    }
+
     private function waitForProcessing(string $mediaId, int $maxAttempts = 20): void
     {
         $lastProcessingInfo = null;
@@ -370,11 +559,7 @@ class XPublisher
         for ($i = 0; $i < $maxAttempts; $i++) {
             // Official status endpoint: GET /2/media/upload?media_id=...&command=STATUS
             // (not GET /2/media/{id} — that path is not the upload-status contract).
-            $response = $this->getHttpClient()
-                ->get("{$this->baseUrl}/media/upload", [
-                    'media_id' => $mediaId,
-                    'command' => 'STATUS',
-                ]);
+            $response = $this->mediaStatus($mediaId);
 
             if ($response->failed()) {
                 Log::error('X media status check error', ['body' => $this->redactResponseBody($response->body())]);
@@ -384,8 +569,7 @@ class XPublisher
             }
 
             $responseData = $response->json();
-            $processingInfo = data_get($responseData, 'processing_info')
-                ?? data_get($responseData, 'data.processing_info');
+            $processingInfo = data_get($responseData, 'data.processing_info');
 
             // If processing_info doesn't exist, assume it's ready
             if ($processingInfo === null) {
@@ -393,13 +577,13 @@ class XPublisher
             }
 
             $lastProcessingInfo = $processingInfo;
-            $state = data_get($processingInfo, 'state', 'unknown');
+            $state = $this->processingState($processingInfo);
 
-            if ($state === 'succeeded') {
+            if ($state === MediaProcessingState::Succeeded) {
                 return;
             }
 
-            if ($state === 'failed') {
+            if ($state === MediaProcessingState::Failed) {
                 $error = data_get($processingInfo, 'error', 'Unknown error');
                 $rawError = is_string($error) ? $error : json_encode($error);
 
@@ -413,22 +597,46 @@ class XPublisher
                 );
             }
 
-            Sleep::for(max(0, (int) data_get($processingInfo, 'check_after_secs', 3)))->seconds();
+            Sleep::for(min(self::MEDIA_STATUS_MAX_WAIT_SECONDS, max(0, (int) data_get($processingInfo, 'check_after_secs', 3))))->seconds();
         }
 
-        $rawResponse = is_array($lastProcessingInfo) ? json_encode($lastProcessingInfo) : null;
+        if ($this->processingState($lastProcessingInfo)?->isProcessing() !== true) {
+            Log::error('X media processing timed out', [
+                'media_id' => $mediaId,
+                'processing_info' => $lastProcessingInfo,
+            ]);
 
-        Log::error('X media processing timed out', [
+            throw new XPublishException(
+                userMessage: 'X media processing timed out. Please try again.',
+                category: ErrorCategory::ServerError,
+                platformErrorCode: 'media-processing-timeout',
+                rawResponse: is_array($lastProcessingInfo) ? json_encode($lastProcessingInfo) : null,
+            );
+        }
+
+        Log::warning('X media still processing, publish rescheduled', [
             'media_id' => $mediaId,
             'processing_info' => $lastProcessingInfo,
         ]);
 
-        throw new XPublishException(
-            userMessage: 'X media processing timed out. Please try again.',
-            category: ErrorCategory::ServerError,
-            platformErrorCode: 'media-processing-timeout',
-            rawResponse: $rawResponse,
+        throw new PlatformUnavailableException(
+            message: "X is still processing media {$mediaId}",
+            context: [
+                PublishCheckpoint::X_MEDIA => [
+                    ...$this->uploadedMedia,
+                    ...($this->currentMediaItemId !== null ? [$this->currentMediaItemId => $mediaId] : []),
+                ],
+            ],
+            retryDelaySeconds: self::MEDIA_PROCESSING_RETRY_DELAY_SECONDS,
+            maxRetries: self::MEDIA_PROCESSING_MAX_RETRIES,
         );
+    }
+
+    private function processingState(mixed $processingInfo): ?MediaProcessingState
+    {
+        $state = data_get($processingInfo, 'state');
+
+        return is_string($state) ? MediaProcessingState::tryFrom($state) : null;
     }
 
     private function handleApiError(Response $response): never

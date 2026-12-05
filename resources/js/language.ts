@@ -1,8 +1,8 @@
 import { getActiveLanguage, loadLanguageAsync } from 'laravel-vue-i18n';
 import { ref } from 'vue';
 
-import dayjs from './dayjs';
-import type { Auth, Language } from './types';
+import dayjs from '@/dayjs';
+import type { Auth, Language } from '@/types';
 
 interface LocaleProps {
     locale?: string;
@@ -19,6 +19,10 @@ const chosen = ref<string | null>(null);
  */
 export const activeLocale = ref('en');
 
+export const textDirection = ref<'ltr' | 'rtl'>(
+    document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr',
+);
+
 export const guestLocale = (): string | null => chosen.value;
 
 /**
@@ -31,6 +35,7 @@ const align = (locale: string, direction?: string): void => {
 
     if (direction) {
         document.documentElement.dir = direction;
+        textDirection.value = direction === 'rtl' ? 'rtl' : 'ltr';
     }
 };
 
@@ -93,7 +98,9 @@ export const syncLocale = (props: LocaleProps): void => {
 export const i18nConfig = (lang: string) => ({
     lang,
     resolve: async (locale: string) => {
-        const langs = import.meta.glob('../../lang/*.json');
+        const langs = import.meta.glob<{ default: Record<string, string> }>(
+            '../../lang/*.json',
+        );
 
         return await langs[`../../lang/php_${locale}.json`]();
     },

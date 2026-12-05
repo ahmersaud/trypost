@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources\App;
 
+use App\Support\ChannelPermissions;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -20,12 +21,15 @@ class PlatformConfigResource extends JsonResource
         return [
             'id' => $this->id,
             'platform' => $this->platform->value,
-            'maxContentLength' => $this->platform->maxContentLength(),
+            'maxContentLength' => $this->resource->maxContentLength(),
+            'maxHashtags' => $this->platform->maxHashtags(),
             'maxImages' => $this->platform->maxImages(),
             'allowedMediaTypes' => array_map(fn ($type) => $type->value, $this->platform->allowedMediaTypes()),
             'supportsTextOnly' => $this->platform->supportsTextOnly(),
             'requiresContent' => $this->platform->requiresContent(),
             'publishConfig' => $this->platform->publishConfig(),
+            'missingPermissions' => (object) ChannelPermissions::missing($this->resource),
+            'disabledFeatures' => ChannelPermissions::disabledFeatures($this->platform),
         ];
     }
 }

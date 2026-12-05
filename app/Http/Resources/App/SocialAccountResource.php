@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Http\Resources\App;
 
+use App\Support\ChannelPermissions;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
@@ -24,10 +25,13 @@ class SocialAccountResource extends JsonResource
             'display_label' => $this->display_label,
             'handle_label' => $this->handle_label,
             'avatar_url' => $this->avatar_url,
+            'verified_badge' => $this->verified_badge,
             'profile_url' => $this->profile_url,
             'status' => $this->status,
-            'is_active' => $this->is_active,
+            'timezone' => $this->timezone,
+            'has_posting_schedule' => $this->hasPostingSchedule(),
             'error_message' => $this->error_message,
+            'missing_permissions' => (object) ChannelPermissions::missing($this->resource),
             'last_used_at' => $this->last_used_at,
             'created_at' => $this->created_at,
         ];

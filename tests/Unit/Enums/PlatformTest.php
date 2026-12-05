@@ -3,8 +3,10 @@
 declare(strict_types=1);
 
 use App\Enums\Media\Type as MediaType;
+use App\Enums\SocialAccount\GatedFeature;
 use App\Enums\SocialAccount\Platform;
 use App\Enums\TikTok\PrivacyLevel;
+use App\Support\ChannelPermissions;
 
 test('platform has correct labels', function () {
     expect(Platform::LinkedIn->label())->toBe('LinkedIn');
@@ -40,7 +42,7 @@ test('platform has correct allowed media types', function () {
     expect(Platform::LinkedInPage->allowedMediaTypes())->toContain(MediaType::Image, MediaType::Video, MediaType::Document);
     expect(Platform::X->allowedMediaTypes())->toContain(MediaType::Image, MediaType::Video);
     expect(Platform::X->allowedMediaTypes())->not->toContain(MediaType::Document);
-    expect(Platform::TikTok->allowedMediaTypes())->toBe([MediaType::Video]);
+    expect(Platform::TikTok->allowedMediaTypes())->toBe([MediaType::Image, MediaType::Video]);
     expect(Platform::YouTube->allowedMediaTypes())->toBe([MediaType::Video]);
     expect(Platform::Instagram->allowedMediaTypes())->toContain(MediaType::Image, MediaType::Video);
 });
@@ -62,7 +64,7 @@ test('platform has correct max content length', function () {
     expect(Platform::LinkedIn->maxContentLength())->toBe(3000);
     expect(Platform::X->maxContentLength())->toBe(280);
     expect(Platform::TikTok->maxContentLength())->toBe(2200);
-    expect(Platform::YouTube->maxContentLength())->toBe(100);
+    expect(Platform::YouTube->maxContentLength())->toBe(5000);
     expect(Platform::Facebook->maxContentLength())->toBe(10000);
     expect(Platform::Instagram->maxContentLength())->toBe(2200);
     expect(Platform::Threads->maxContentLength())->toBe(500);
@@ -379,7 +381,7 @@ test('google business has correct label and color', function () {
 test('google business has correct media rules', function () {
     expect(Platform::GoogleBusiness->allowedMediaTypes())->toBe([MediaType::Image]);
     expect(Platform::GoogleBusiness->maxImages())->toBe(1);
-    expect(Platform::GoogleBusiness->supportsAltText())->toBeFalse();
+    expect(Platform::GoogleBusiness->supportsImageAltText())->toBeFalse();
     expect(Platform::GoogleBusiness->maxContentLength())->toBe(1500);
 });
 
@@ -394,7 +396,7 @@ test('google business has a real token refresh flow with a 1 hour default ttl', 
 });
 
 test('google business requires the business.manage scope to publish', function () {
-    expect(Platform::GoogleBusiness->requiredPublishScopes())->toBe([
+    expect(ChannelPermissions::scopes(Platform::GoogleBusiness, GatedFeature::Publish))->toBe([
         'https://www.googleapis.com/auth/business.manage',
     ]);
 });
@@ -416,4 +418,80 @@ test('google business can be disabled via config', function () {
 
 test('tiktok publish config privacy options come from the privacy level enum', function () {
     expect(Platform::TikTok->publishConfig()['privacyLevelOptions'])->toBe(PrivacyLevel::values());
+});
+
+test('x publish config serves the poll limits', function () {
+    expect(Platform::X->publishConfig())->toBe(['poll' => [
+        'minOptions' => 2,
+        'maxOptions' => 4,
+        'optionMaxLength' => 25,
+        'minDuration' => 5,
+        'maxDuration' => 10080,
+        'defaultDuration' => 1440,
+        'questionMaxLength' => 280,
+        'multipleChoice' => false,
+        'hideTotals' => false,
+    ]]);
+});
+
+test('mastodon publish config serves the poll limits, with multiple choice and hidden totals', function () {
+    expect(Platform::Mastodon->publishConfig())->toBe(['poll' => [
+        'minOptions' => 2,
+        'maxOptions' => 4,
+        'optionMaxLength' => 50,
+        'minDuration' => 5,
+        'maxDuration' => 43200,
+        'defaultDuration' => 1440,
+        'questionMaxLength' => null,
+        'multipleChoice' => true,
+        'hideTotals' => true,
+    ]]);
+});
+
+test('threads publish config serves the poll limits, without a length to pick', function () {
+    expect(Platform::Threads->publishConfig())->toBe(['poll' => [
+        'minOptions' => 2,
+        'maxOptions' => 4,
+        'optionMaxLength' => 25,
+        'minDuration' => null,
+        'maxDuration' => null,
+        'defaultDuration' => null,
+        'questionMaxLength' => null,
+        'multipleChoice' => false,
+        'hideTotals' => false,
+    ]]);
+});
+
+test('youtube publish config exposes only the fixed categories and the default', function () {
+    $config = Platform::YouTube->publishConfig();
+
+    expect(array_keys($config))->toBe(['categoryOptions', 'defaultCategoryId'])
+        ->and($config['categoryOptions'])->toHaveCount(15)
+        ->and($config['categoryOptions'][0])->toBe(['value' => '2', 'labelKey' => 'posts.form.youtube.categories.autos_and_vehicles'])
+        ->and($config['defaultCategoryId'])->toBe('22');
+});
+
+test('enabled lists the enabled platforms in their declared order', function () {
+    foreach (Platform::cases() as $platform) {
+        config(["trypost.platforms.{$platform->value}.enabled" => true]);
+    }
+
+    config(['trypost.platforms.x.enabled' => false, 'trypost.platforms.threads.enabled' => false]);
+
+    expect(Platform::enabled())->toBe(collect(Platform::cases())->reject(fn (Platform $platform): bool => collect([Platform::X, Platform::Threads])->contains($platform))->values()->all());
+});
+
+test('enabledNetworks lists each network of the enabled platforms once', function () {
+    foreach (Platform::cases() as $platform) {
+        config(["trypost.platforms.{$platform->value}.enabled" => false]);
+    }
+
+    config(['trypost.platforms.linkedin.enabled' => true, 'trypost.platforms.linkedin-page.enabled' => true, 'trypost.platforms.x.enabled' => true]);
+
+    expect(Platform::enabledNetworks())->toBe(['linkedin', 'x']);
+});
+
+test('forNetworks returns every platform of the networks', function () {
+    expect(Platform::forNetworks(['linkedin', 'instagram']))
+        ->toEqualCanonicalizing([Platform::LinkedIn, Platform::LinkedInPage, Platform::Instagram, Platform::InstagramFacebook]);
 });
