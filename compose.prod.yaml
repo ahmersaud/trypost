@@ -20,6 +20,9 @@ services:
       APP_DEBUG: "${APP_DEBUG}"
       APP_KEY: "${APP_KEY}"
       APP_URL: "${APP_URL}"
+      # Caddy sits in front of the app on the Docker network; trust it so
+      # Laravel sees X-Forwarded-Proto=https and emits https asset URLs.
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-172.16.0.0/12}"
       LEGAL_TERMS_URL: "${LEGAL_TERMS_URL}"
       LEGAL_PRIVACY_URL: "${LEGAL_PRIVACY_URL}"
       SELF_HOSTED: "${SELF_HOSTED}"
