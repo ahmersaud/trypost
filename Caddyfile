@@ -4,6 +4,16 @@
 
 {$APP_DOMAIN} {
 
+	@guestHome {
+		path /
+		not header_regexp Cookie trypost-session=
+	}
+	handle @guestHome {
+		rewrite * /home.html
+		root * /srv/legal
+		file_server
+	}
+
 	handle /privacy {
 		rewrite * /privacy.html
 		root * /srv/legal
