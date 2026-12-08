@@ -115,8 +115,9 @@ services:
       TIKTOK_CLIENT_REDIRECT: "${TIKTOK_CLIENT_REDIRECT}"
       # PINTEREST_CLIENT_ID: ""
       # PINTEREST_CLIENT_SECRET: ""
-      # GOOGLE_CLIENT_ID: ""             # YouTube + Google login
-      # GOOGLE_CLIENT_SECRET: ""
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET}"
+      GOOGLE_CLIENT_REDIRECT: "${GOOGLE_CLIENT_REDIRECT}"
 
       # ===== AI (optional — leave blank to disable AI features) =====
       # OPENAI_API_KEY: ""
