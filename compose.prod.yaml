@@ -118,6 +118,7 @@ services:
       GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID}"
       GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET}"
       GOOGLE_CLIENT_REDIRECT: "${GOOGLE_CLIENT_REDIRECT}"
+      YOUTUBE_SCOPES: "${YOUTUBE_SCOPES}"
 
       # ===== AI (optional — leave blank to disable AI features) =====
       # OPENAI_API_KEY: ""
